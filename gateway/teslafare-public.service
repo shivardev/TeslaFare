@@ -1,0 +1,28 @@
+[Unit]
+Description=TeslaFare public trip API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=konda
+WorkingDirectory=/home/konda/teslafare-preview
+Environment=GOMEMLIMIT=36MiB
+Environment=GOMAXPROCS=2
+EnvironmentFile=/etc/teslafare/public.env
+Environment=FRONTEND_URL=https://teslaflare.blazingbane.com
+Environment=PUBLIC_URL=https://teslaflare.blazingbane.com
+Environment=REQUIRE_COLLECTOR_KEY=true
+Environment=COMMUNITY_PRICES=false
+Environment=CLIENT_IP_HEADER=X-Real-IP
+ExecStart=/home/konda/teslafare-preview/gateway/native -listen 127.0.0.1:8805 -db .data/public.sqlite3 -seed app/data/price_seed.json
+Restart=on-failure
+RestartSec=5
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+MemoryMax=96M
+CPUQuota=150%
+
+[Install]
+WantedBy=multi-user.target

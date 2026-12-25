@@ -18,6 +18,10 @@ TeslaFare compares departure times, real road distances, battery state, charging
 > [!IMPORTANT]
 > This is an independent, unofficial project. It is not affiliated with or endorsed by Tesla. Results are planning estimates—not guaranteed prices, range predictions, or navigation instructions.
 
+## Static frontend and Pi preview
+
+The [Cloudflare Pages build](frontend/README.md) keeps the original interface and moves the charging search into a browser worker. The Pi runs a standalone Go and SQLite API. The Python project below remains available for comparison. The separate [React prototype](lite/README.md) has a smaller feature set.
+
 ## Why this project exists
 
 Tesla's built-in trip planner is excellent at getting a Tesla to its destination with convenient Supercharger stops. [A Better Routeplanner](https://abetterrouteplanner.com/) is excellent at detailed energy modeling and building a feasible EV route. Other tools focus on fewer stops, faster charging, live availability, or simply finding chargers near the road.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -129,6 +130,8 @@ def point_to_polyline_miles(point: Coordinate, geometry: list[list[float]]) -> t
 
 class SuperchargeInfoProvider:
     def __init__(self, url: str, cache: CacheDB, timeout: float, user_agent: str, tesla_base_url: str):
+        self._open_sites: list[Charger] | None = None
+        self._expires = 0.0
         self.url = url
         self.cache = cache
         self.timeout = timeout
@@ -136,6 +139,10 @@ class SuperchargeInfoProvider:
         self.tesla_base_url = tesla_base_url.rstrip("/")
 
     async def all_open(self) -> list[Charger]:
+        # Collection pages poll frequently. Reuse the parsed catalog briefly.
+        # Route-specific properties are set on copies in corridor_candidates.
+        if self._open_sites is not None and time.monotonic() < self._expires:
+            return self._open_sites
         cached = self.cache.get("chargers", "allSites", max_age_seconds=24 * 3600)
         if cached is None:
             async with httpx.AsyncClient(timeout=max(self.timeout, 30), headers={"User-Agent": self.user_agent}) as client:
@@ -172,6 +179,8 @@ class SuperchargeInfoProvider:
                     tesla_url=f"{self.tesla_base_url}/{location_id}",
                 )
             )
+        self._open_sites = chargers
+        self._expires = time.monotonic() + 300
         return chargers
 
     @staticmethod

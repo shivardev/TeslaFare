@@ -1,0 +1,23 @@
+[Unit]
+Description=TeslaFare private trip API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=konda
+WorkingDirectory=/home/konda/teslafare-preview
+Environment=GOMEMLIMIT=36MiB
+Environment=GOMAXPROCS=2
+EnvironmentFile=-/home/konda/teslafare-preview/api.env
+ExecStart=/home/konda/teslafare-preview/gateway/native -db .data/native.sqlite3 -seed .data/superchargers.json
+Restart=on-failure
+RestartSec=5
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+MemoryMax=96M
+CPUQuota=150%
+
+[Install]
+WantedBy=multi-user.target

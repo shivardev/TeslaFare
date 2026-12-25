@@ -1,0 +1,10 @@
+[Unit]
+Description=Private TeslaFare API forwarding to the Pi
+
+[Service]
+ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 127.0.0.1:8803:127.0.0.1:8803 PI
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=default.target

@@ -68,7 +68,7 @@ function note(text, seconds = 20) { missingNote = text ? {text, until: Date.now(
 async function refreshPriceSession() {
   if (!priceSession || !tripData || document.hidden) return;
   try {
-    const response = await fetch(`/api/price-sessions/${priceSession}`, {cache: 'no-store'});
+    const response = await apiFetch(`/api/price-sessions/${priceSession}`, {cache: 'no-store'});
     if (!response.ok) return;
     sessionState = (await response.json()).stations || {};
   } catch (_) { return; }
@@ -95,7 +95,7 @@ window.addEventListener('focus', refreshPriceSession);
 function markOpening(ids) {
   if (!ids.length || !priceSession) return;
   ids.forEach(id => { sessionState[id] = {status: 'opening'}; });
-  fetch(`/api/price-sessions/${priceSession}/opening`, {
+  apiFetch(`/api/price-sessions/${priceSession}/opening`, {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({station_ids: ids}),
   }).catch(() => {});
   renderMissing();
@@ -118,6 +118,7 @@ function openMissing(ids, alreadyOpened = 0) {
 // The panel is redrawn on every price-session check (every 3 s). Replacing its HTML while someone is clicking
 // swallows the click (and wipes a price being typed), so only touch the DOM when the content really changed.
 let missingNext = [];
+let priceQueueTab = null;
 function setMissingHtml(section, html) {
   if (section.dataset.rendered === html) return;
   const open = section.querySelector('.missing-list')?.open;
@@ -134,7 +135,10 @@ function renderMissing() {
   if (!missing.length) { setMissingHtml(section, ''); return; }
   const estimate = Number(lastRequest?.fallback_price_per_kwh ?? 0.4).toFixed(2);
   const state = id => sessionState[id]?.status || 'missing';
-  const next = missing.filter(c => state(c.station_id) !== 'opening').slice(0, 5);
+  const available = missing.filter(c => state(c.station_id) !== 'opening');
+  const next = available.slice(0, 5);
+  const collecting = priceQueueTab && !priceQueueTab.closed;
+  const queueIds = available.map(c => encodeURIComponent(c.station_id)).join(',');
   const label = next.length === missing.length && next.length <= 5 ? `Open ${next.length === 1 ? 'it' : `all ${next.length}`} on Tesla` : `Open next ${next.length} on Tesla`;
   const statusText = missingNote && missingNote.until > Date.now() ? missingNote.text : '';
   const rows = missing.map(c => {
@@ -153,27 +157,44 @@ function renderMissing() {
     </div>
     ${statusText ? `<div class="missing-status">${esc(statusText)}</div>` : ''}
     <div class="missing-actions">
-      ${next.length
+      ${collecting ? '<button type="button" class="primary-btn" id="stop-prices">Stop collecting</button>'
+        : available.length > 1 ? `<a id="fetch-all" class="primary-btn" href="${esc(findusUrl(available[0].station_id))}" target="${esc(teslaTab('queue-' + queueIds))}">Get all ${available.length} prices</a>` : ''}
+      ${collecting ? '' : next.length
         // A real link for the first station: browsers never block a link click (they do block extra pop-ups).
         ? `<a id="fetch-missing" class="primary-btn" href="${esc(findusUrl(next[0].station_id))}" target="${esc(teslaTab(`b${next[0].station_id}`))}">${label}</a>`
         : '<button id="fetch-missing" class="primary-btn" type="button" disabled>Waiting for Tesla tabs…</button>'}
-      <span class="muted">${helperVersion
-        ? 'Each tab reads the price and closes itself; your plan updates on its own.'
-        : 'With the TeslaFare helper installed, each tab reads the price and closes itself and your plan updates on its own. Without it, the tabs just open so you can check prices.'}</span>
+      <span class="muted">${collecting ? 'Collecting in one Tesla tab. Keep it open until it finishes.'
+        : `Get all visits each station in one tab. Requires <a href="${esc(apiURL('/collector.user.js'))}" target="_blank">price helper 5.2 or newer</a>.`}</span>
     </div>
     ${helperVersion ? '' : `<details class="helper-setup"><summary><b>Get these prices automatically (1-minute setup)</b></summary>
       <ol>
         <li>Install <a href="https://www.tampermonkey.net/" target="_blank" rel="noopener">Tampermonkey</a> or Violentmonkey for your browser.</li>
-        <li>Install the <a href="/collector.user.js" target="_blank">TeslaFare price helper</a> (your extension shows an Install button).</li>
+        <li>Install the <a href="${esc(apiURL('/collector.user.js'))}" target="_blank">TeslaFare price helper</a> (your extension shows an Install button).</li>
         <li>Reload this page and plan again.</li>
       </ol>
-      <p class="muted">The helper only reads the price Tesla's site shows you, in your own browser, and sends it to this trip. Prices it captures are used for your trip and aren't shared.</p>
+      <p class="muted">The helper only reads the price Tesla's site shows you, in your own browser, and sends it to this trip. Captured prices can also update this server’s shared price list.</p>
     </details>`}
     <details class="missing-list" ${missing.length <= 6 ? 'open' : ''}><summary>${missing.length} station${missing.length === 1 ? '' : 's'} without a price</summary><ul>${rows}</ul></details>`);
   missingNext = next.map(c => c.station_id);
 }
 document.getElementById('missing-prices').addEventListener('click', event => {
   // Handled here (not on the button itself) so it keeps working however often the panel is redrawn.
+  if (event.target.closest('#stop-prices')) {
+    priceQueueTab?.close();
+    priceQueueTab = null;
+    note('Collection stopped. Prices already received are saved for this trip.');
+    renderMissing();
+    return;
+  }
+  const all = event.target.closest('#fetch-all');
+  if (all) {
+    event.preventDefault();
+    if (priceQueueTab && !priceQueueTab.closed) return;
+    priceQueueTab = window.open(all.href, all.target);
+    if (priceQueueTab) markOpening([missingNext[0]]);
+    else { note('Allow one Tesla tab for this site and try again.'); renderMissing(); }
+    return;
+  }
   if (event.target.closest('#fetch-missing')) {
     if (!missingNext.length) { event.preventDefault(); return; }
     // The link itself opens the first station; the rest open as pop-ups (allowed once the site may open pop-ups).
@@ -196,8 +217,8 @@ document.getElementById('missing-prices').addEventListener('click', event => {
   use.disabled = true;
   runTrip({...lastRequest, price_overrides: myPricesPayload(setMyPrice(use.dataset.myPrice, price))});
 });
-const STATUS_LABELS = {verified:'Live', cached:'Cached', historical:'Historical', manual:'Entered by you', captured:'From your browser', estimated:'Estimated', unknown:'Unknown', fetching:'Fetching', excluded:'Excluded'};
-const CATEGORY_LABELS = {'CHEAPEST':'Lowest cost', 'CHEAP + FAST':'Cheap + fast', 'BALANCED':'Balanced', 'FASTEST REASONABLE':'Fastest', 'MOST EXPENSIVE REASONABLE':'Highest cost', 'WHAT IF':'What-if'};
+const STATUS_LABELS = {verified:'Saved', cached:'Cached', historical:'Historical', manual:'Entered by you', captured:'From your browser', estimated:'Estimated', unknown:'Unknown', fetching:'Fetching', excluded:'Excluded'};
+const CATEGORY_LABELS = {'SMOOTHER':'Moderate charging stops','LOWER COST':'Lower cost · short or high charge','SAME TIME':'Lowest at recommended time','MORE MARGIN':'More reserve','PRACTICAL':'Low cost + convenience','CHEAPEST':'Lowest cost', 'CHEAP + FAST':'Cheap + fast', 'BALANCED':'Balanced', 'FASTEST REASONABLE':'Fastest at recommended time', 'MOST EXPENSIVE REASONABLE':'Highest cost', 'WHAT IF':'What-if'};
 const icon = (id, cls = 'ico') => `<svg class="${cls}"><use href="#${id}"/></svg>`;
 const boltIcon = `<svg><use href="#i-bolt"/></svg>`;
 
@@ -205,12 +226,23 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 }
 function fmtMinutes(mins) {
-  const h = Math.floor(mins / 60), m = Math.round(mins % 60);
+  const h = Math.floor(Math.round(mins) / 60), m = Math.round(mins) % 60;
   return h ? `${h} h ${m} min` : `${m} min`;
 }
-function fmtClock(iso) { return new Date(iso).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}); }
-function fmtDay(iso) { return new Date(iso).toLocaleDateString([], {weekday:'short', month:'short', day:'numeric', year:'numeric'}); }
-function fmtDayTime(iso) { return new Date(iso).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'}); }
+function tripClock(iso, options) {
+  const zone = tripData?.origin_timezone;
+  const date = new Date(iso);
+  if (!Number.isFinite(+date)) return '—';
+  if (!/(Z|[+-]\d\d:\d\d)$/.test(iso)) return date.toLocaleString([], options);
+  try { if (zone) return date.toLocaleString([], {...options, timeZone:zone}); } catch (_) {}
+  const offset = tripData?.departure_options?.[0]?.departure_time?.match(/([+-])(\d\d):(\d\d)$/);
+  if (!offset) return date.toLocaleString([], options);
+  date.setUTCMinutes(date.getUTCMinutes() + (offset[1] === '-' ? -1 : 1) * (60 * Number(offset[2]) + Number(offset[3])));
+  return date.toLocaleString([], {...options, timeZone:'UTC'});
+}
+function fmtClock(iso) { return tripClock(iso, {hour:'numeric', minute:'2-digit'}); }
+function fmtDay(iso) { return tripClock(iso, {weekday:'short', month:'short', day:'numeric', year:'numeric'}); }
+function fmtDayTime(iso) { return tripClock(iso, {weekday:'short', hour:'numeric', minute:'2-digit'}); }
 function money(v) { return `$${v.toFixed(2)}`; }
 function shortName(name) { return String(name || '').split(/,| - /)[0].trim(); }
 function cityState(address) {
@@ -227,7 +259,7 @@ function placeLabel(text) {
 function placeText(text) { const p = placeLabel(text); return p.region ? `${p.city}, ${p.region}` : p.city; }
 
 function saveLastTrip(request) {
-  if (!request || request.replay_scenario) return;
+  if (!request || request.replay_scenario || /^[-+0-9.]+,\s*[-+0-9.]+$/.test(request.from_location.trim())) return;
   try {
     localStorage.setItem(SAVED_TRIP_KEY, JSON.stringify({
       version: 1,
@@ -252,6 +284,9 @@ function restoreLastTrip() {
       .map(stop => ({location: stop.location, dwell: Number(stop.dwell_minutes) || 0})) : [];
 
     const values = {
+      'observed': request.observed_wh_per_mile || null,
+      'setup-min': request.setup_minutes,
+      'stop-saving': request.min_stop_saving,
       'fallback-price': request.fallback_price_per_kwh,
       'starting-soc': request.starting_soc,
       'min-charger-soc': request.min_charger_soc,
@@ -261,7 +296,7 @@ function restoreLastTrip() {
       'custom-peak-kw': request.custom_peak_charge_kw,
     };
     for (const [id, value] of Object.entries(values)) {
-      if (value !== null && value !== undefined && Number.isFinite(Number(value))) document.getElementById(id).value = value;
+      if (document.getElementById(id) && value !== null && value !== undefined && Number.isFinite(Number(value))) document.getElementById(id).value = value;
     }
     const vehicle = document.getElementById('vehicle-profile');
     if ([...vehicle.options].some(option => option.value === request.vehicle_profile_id)) vehicle.value = request.vehicle_profile_id;
@@ -282,7 +317,7 @@ function stationName(name) {
   const site = String(name || '').split(' - ').slice(1).join(' - ').trim();
   return site ? `${shortName(name)} · ${site}` : `${shortName(name)} Supercharger`;
 }
-function planKey(p) { return `${p.departure_time}|${p.stops.map(s => s.station_id).join(',')}|${p.charging_cost}`; }
+function planKey(p) { return !p ? '' : `${p.departure_time}|${p.stops.map(s => s.station_id).join(',')}|${p.charging_cost}`; }
 function chargerById(id) { return tripData?.nearby_chargers.find(c => c.station_id === id); }
 function googleMapsUrl(coordinate) {
   return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${coordinate.lat},${coordinate.lon}`)}`;
@@ -351,6 +386,26 @@ function priceAge(iso) {
   const hours = (Date.now() - new Date(iso).getTime()) / 3600000;
   if (!Number.isFinite(hours)) return '';
   return hours < 1 ? 'in the last hour' : hours < 48 ? `${Math.round(hours)} h ago` : `${Math.round(hours / 24)} days ago`;
+}
+function priceLabel(c) {
+  if (!c) return 'Unavailable';
+  const status = c.pricing_status;
+  if (!['verified','cached','captured'].includes(status)) return STATUS_LABELS[status] || status;
+  const at = c.pricing?.fetched_at;
+  const age = Date.now() - Date.parse(at);
+  if (!Number.isFinite(age) || age < 0) return 'Saved · age unknown';
+  return (age >= 86400000 ? 'Stale' : STATUS_LABELS[status]) + ' · ' + priceAge(at);
+}
+function planBadge(plan) {
+  if (plan.stops.some(s => s.price_is_estimate || chargerById(s.station_id)?.pricing_status === 'estimated')) return 'Includes estimates';
+  if (plan.stops.some(s => priceLabel(chargerById(s.station_id)).startsWith('Stale'))) return 'Includes stale prices';
+  return '';
+}
+function planTitle(plan) {
+  const warning = planBadge(plan);
+  const title = warning && plan.category === 'CHEAPEST' ? 'Cost comparison' : CATEGORY_LABELS[plan.category];
+  const low = plan.arrival_soc != null && stressRows(plan).some(r => r.projected < 5);
+  return [title,warning,low ? '⚠ Below 5% at +12% use' : ''].filter(Boolean).join(' · ');
 }
 function priceRange(schedule) {
   if (!schedule?.bands?.length) return null;
@@ -464,11 +519,11 @@ function updateVehicleAssumption() {
   document.querySelectorAll('.custom-vehicle-field').forEach(el => { el.hidden = !custom; });
   const option = select.selectedOptions[0];
   const kwh = custom ? Number(document.getElementById('custom-battery-kwh').value) : Number(option.dataset.kwh);
-  const whmi = custom ? Number(document.getElementById('custom-whmi').value) : Number(option.dataset.whmi);
+  const whmi = Number(document.getElementById('observed')?.value) || (custom ? Number(document.getElementById('custom-whmi').value) : Number(option.dataset.whmi));
   const peak = custom ? Number(document.getElementById('custom-peak-kw').value) : Number(option.dataset.peak);
   const range = kwh > 0 && whmi > 0 ? Math.round(kwh * 1000 / whmi) : null;
   document.getElementById('vehicle-assumption').innerHTML = range
-    ? `<b>Estimated highway range: ${range} mi at 100%</b><br>${kwh} kWh usable · ${whmi} Wh/mi · charges up to ~${peak} kW. Fixed-condition estimate; elevation, weather and speed are not yet modeled.`
+    ? `<b>Estimated highway range: ${range} mi at 100%</b><br>${kwh} kWh assumed usable · ${whmi} Wh/mi · charges up to ~${peak} kW. Fixed-condition estimate; elevation, weather and speed are not yet modeled.`
     : 'Enter usable battery capacity and highway efficiency to estimate range.';
 }
 
@@ -479,7 +534,7 @@ function updateSummary(departureIso) {
   const viaEl = document.getElementById('sum-via');
   viaEl.textContent = via.length ? `via ${via.map((s, i) => `${stopLetter(i)} ${placeLabel(s.location).city}`).join(' · ')}` : '';
   viaEl.title = viaEl.textContent;
-  const depart = departureIso || document.getElementById('desired-departure').value;
+  const depart = departureIso || (liveMode ? new Date().toISOString() : document.getElementById('desired-departure').value);
   document.getElementById('sum-depart').textContent = depart ? `${fmtDay(depart)} · ${fmtClock(depart)}` : '—';
   const soc = Number(document.getElementById('starting-soc').value) || 0;
   document.getElementById('sum-soc').textContent = `${soc}%`;
@@ -495,7 +550,7 @@ function routeTravelLegs(plan) {
   const events = [
     ...(plan.stops || []).map(stop => ({
       arrivalTime: stop.arrival_time,
-      departureTime: new Date(new Date(stop.arrival_time).getTime() + stop.charging_minutes * 60000).toISOString(),
+      departureTime: new Date(new Date(stop.arrival_time).getTime() + (stop.charging_minutes + (stop.setup_minutes || 0)) * 60000).toISOString(),
       label: shortName(stop.station_name),
     })),
     ...(plan.waypoints || []).map(stop => ({
@@ -521,6 +576,31 @@ function routeTravelLegs(plan) {
   };
 }
 
+// Compare the same charge targets. Waypoints consume energy without resetting
+// the extra draw. A charger resets it only if the car can get there.
+function stressRows(plan) {
+  const visits = [...plan.stops, ...(plan.waypoints || [])].sort((a,b) => Date.parse(a.arrival_time) - Date.parse(b.arrival_time));
+  let start = plan.starting_soc;
+  let stranded = false;
+  return [...visits, plan].map(v => {
+    const projected = v.arrival_soc - 0.12 * (start - v.arrival_soc);
+    const row = {name:v === plan ? 'Destination' : v.station_name || v.name, expected:v.arrival_soc, projected, stranded};
+    if (v.station_id) start = v.departure_soc;
+    if (projected <= 0) stranded = true;
+    return row;
+  });
+}
+function marginHtml(plan, vehicle) {
+  if (!vehicle.highway_wh_per_mile || plan.arrival_soc == null) return '';
+  const rows = stressRows(plan);
+  const low = rows.some(r => r.projected < 5);
+  const rate = vehicle.highway_wh_per_mile;
+  return `<details class="reserve-rule" ${low ? 'open' : ''}><summary>${low ? '⚠ Below 5% on at least one leg' : 'Arrival battery by leg'} at 12% higher consumption</summary>
+    <div>At ${Math.round(rate)} vs ${Math.round(rate * 1.12)} Wh/mi · ${vehicle.battery_usable_kwh} kWh assumed usable
+    ${rows.map(r => `<div class="${r.projected < 5 ? 'warning' : ''}">${esc(r.name)} · ${r.expected.toFixed(1)}% → ${r.projected <= 0 ? 'Out of range' : r.projected.toFixed(1) + '%'}${r.stranded ? ' (if previous stops reached)' : ''}</div>`).join('')}
+    ${low ? 'Confirm in Tesla navigation before driving. ' : ''}</div></details>`;
+}
+
 /* Recommended card */
 function renderRecommended(plan) {
   const card = document.getElementById('recommended');
@@ -528,11 +608,11 @@ function renderRecommended(plan) {
   const isBest = best && planKey(best) === planKey(plan);
   const cheapest = Math.min(...[...tripData.plans, ...tripData.departure_options].map(p => p.charging_cost));
   const delta = plan.charging_cost - cheapest;
-  const badge = CATEGORY_LABELS[plan.category] || (delta < 0.005 ? 'Lowest cost' : `+${money(delta)} vs lowest`);
+  const badge = planTitle(plan) || (delta < 0.005 ? 'Lowest cost' : `+${money(delta)} vs lowest`);
   const startSoc = plan.starting_soc ?? Number(lastRequest.starting_soc);
   const endSoc = plan.arrival_soc;
-  const chargerReserve = Number(lastRequest.min_charger_soc ?? tripData.vehicle_assumptions?.min_charger_soc ?? 10);
-  const destinationReserve = Number(lastRequest.destination_soc ?? tripData.vehicle_assumptions?.destination_soc ?? 10);
+  const chargerReserve = Math.max(plan.reserve_floor || 0, Number(lastRequest.min_charger_soc ?? tripData.vehicle_assumptions?.min_charger_soc ?? 10));
+  const destinationReserve = Math.max(plan.reserve_floor || 0, Number(lastRequest.destination_soc ?? tripData.vehicle_assumptions?.destination_soc ?? 10));
   const vehicle = tripData.vehicle_assumptions || {};
   const hasWaypoints = Boolean(plan.waypoints?.length);
   const travel = routeTravelLegs(plan);
@@ -555,7 +635,7 @@ function renderRecommended(plan) {
           ${s.tesla_url ? `<a class="stop-action tesla-action" href="${esc(s.tesla_url)}" target="_blank" rel="noopener" aria-label="Open ${esc(s.station_name)} on Tesla"><b>T</b><span>Tesla</span></a>` : ''}
           <a class="stop-action maps-action" href="${esc(googleMapsUrl(s.coordinate))}" target="_blank" rel="noopener" aria-label="Navigate to ${esc(s.station_name)} with Google Maps">${icon('i-pin')}<span>Google Maps</span></a>
         </span>
-      </div>${explanation}</div>`;
+      </div>${s.rate_boundary ? '<div class="warning">The rate changes near arrival. This estimate uses the arrival rate. Check the price before plugging in.</div>' : ''}${explanation}</div>`;
   });
   const waypointItems = (plan.waypoints || []).map(w => `<div class="stop-item waypoint"><span class="stop-badge wp">${stopLetter(w.index)}</span>
       <div class="stop-card">
@@ -579,6 +659,7 @@ function renderRecommended(plan) {
       <div><b>${fmtMinutes(plan.total_minutes)}</b><span>Est. arrival<br>${fmtDayTime(plan.arrival_time)}</span></div>
       <div><b>${plan.stops.length} ${hasWaypoints ? 'charge' : 'stop'}${plan.stops.length === 1 ? '' : 's'}</b><span>Total charging<br>${fmtMinutes(plan.charging_minutes)}${plan.dwell_minutes ? `<br>At stops ${fmtMinutes(plan.dwell_minutes)}` : ''}</span></div>
     </div>
+    <div class="reserve-rule"><span>Times at origin · ${esc(tripData.origin_timezone || plan.departure_time.slice(-6))}${plan.setup_minutes ? ` · Includes ${plan.setup_minutes} min for plugging in and leaving` : ''}${delta > 0.005 ? ` · ${money(delta)} above lowest cost` : ''}</span></div>
     <div class="soc-row">
       <i class="battery lg" id="rec-start-batt"><i></i></i>
       <div><b>${Math.round(startSoc)}%</b><span>Start</span></div>
@@ -586,11 +667,13 @@ function renderRecommended(plan) {
       ${endSoc == null ? '' : `<div class="end"><b>${Math.round(endSoc)}%</b><span>Arrival</span></div><i class="battery lg" id="rec-end-batt"><i></i></i>`}
     </div>
     <div class="reserve-rule">${icon('i-info')}<span>Modeled as <b>${esc(vehicle.profile_label || 'selected vehicle')}</b> at ${Math.round(vehicle.highway_wh_per_mile || 0)} Wh/mi (${Math.round(vehicle.estimated_highway_range_miles || 0)} mi estimated highway range). This plan keeps at least <b>${chargerReserve}%</b> at chargers and <b>${destinationReserve}%</b> at ${hasWaypoints ? 'each stop and ' : ''}the destination. Elevation and weather are not yet modeled. <button type="button" class="reserve-edit">Edit trip</button>.</span></div>
+    ${marginHtml(plan, vehicle)}
     <div class="stop-list">${timeline}${destinationLeg}${plan.stops.length || plan.waypoints?.length ? '' : '<div class="no-stops">No charging stop required for this departure.</div>'}</div>`;
   setBattery(document.getElementById('rec-start-batt'), startSoc);
   if (endSoc != null) setBattery(document.getElementById('rec-end-batt'), endSoc);
   card.querySelector('.reserve-edit').addEventListener('click', () => {
     toggleForm(true);
+    if (liveMode) quickSettings(true);
     document.getElementById('min-charger-soc').focus();
   });
 }
@@ -606,7 +689,11 @@ function drawMap(plan) {
     el.innerHTML = '';
     map = L.map('map', {zoomControl: false});
     L.control.zoom({position: 'bottomleft'}).addTo(map);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '&copy; OpenStreetMap'}).addTo(map);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      referrerPolicy: 'strict-origin',
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
+    }).addTo(map);
     // Price tags only once zoomed in enough for them not to overlap.
     const zoomClass = () => el.classList.toggle('zoom-near', map.getZoom() >= 7);
     map.on('zoomend', zoomClass);
@@ -634,7 +721,8 @@ function drawMap(plan) {
     map.fitBounds(line.getBounds(), {padding: [50, 50]});
   }
   const o = tripData.origin.coordinate, d = tripData.destination.coordinate;
-  label(add(L.marker([o.lat, o.lon], {icon: L.divIcon({className: '', html: '<div class="origin-dot"></div>', iconSize: [22, 22], iconAnchor: [11, 11]})})),
+  if (!o && !latlngs.length) map.fitBounds([d, ...(plan?.stops || []).map(s => s.coordinate)].map(p => [p.lat,p.lon]), {maxZoom:11});
+  if (o) label(add(L.marker([o.lat, o.lon], {icon: L.divIcon({className: '', html: '<div class="origin-dot"></div>', iconSize: [22, 22], iconAnchor: [11, 11]})})),
     placeLabel(document.getElementById('from').value).city, placeLabel(document.getElementById('from').value).region);
   label(add(L.marker([d.lat, d.lon], {icon: L.divIcon({className: 'pin-icon', html: '<svg><use href="#i-pin"/></svg>', iconSize: [34, 34], iconAnchor: [17, 32]})})),
     placeLabel(document.getElementById('to').value).city, travel ? `${fmtMinutes(travel.destination.drivingMinutes)} drive from last stop` : placeLabel(document.getElementById('to').value).region);
@@ -716,7 +804,7 @@ function whyInfo(c) {
     }
     case 'pricier': return {tone: 'warn', label: 'Pricier then', short: `${price} vs ${refPrice} at ${refName}`, text: `${price}/kWh when you'd arrive at ${at}; the plan charges at ${ref}.${e.cheaper_at ? ` Drops to $${e.cheaper_price.toFixed(2)} at ${fmtClock(e.cheaper_at)}.` : ''}`};
     case 'out_of_range': return {tone: 'bad', label: 'Out of range', short: `Would arrive at ${Math.max(0, Math.round(e.pass_soc))}%`, text: `You'd arrive with about ${Math.max(0, Math.round(e.pass_soc))}%, below your ${lastRequest.min_charger_soc ?? 10}% charger reserve.`};
-    case 'too_early': return {tone: 'muted', label: 'Not needed yet', short: `${Math.round(e.pass_soc)}% when passing`, text: `You'd pass with ${Math.round(e.pass_soc)}% battery, too early to stop. The plan buys its energy later, mainly at ${ref}.`};
+    case 'too_early': return {tone: 'muted', label: 'Not needed yet', short: `${Math.round(e.pass_soc)}% when passing`, text: `You'd pass with ${Math.round(e.pass_soc)}% battery, too early to stop. The plan schedules a later charge.`};
     case 'not_needed': return {tone: 'muted', label: 'Not needed', short: `${Math.round(e.pass_soc)}% when passing`, text: `You'd pass with ${Math.round(e.pass_soc)}%, enough to finish without charging.`};
     case 'detour': return {tone: 'muted', label: 'Detour', short: `+${Math.round(e.detour_minutes)} min detour`, text: `Adds about ${Math.round(e.detour_minutes)} min of driving for no better price than ${ref}.`};
     case 'off_path': return {tone: 'muted', label: 'Off this path', short: 'Not on this route', text: "This plan's route doesn't pass it."};
@@ -727,17 +815,17 @@ function whyInfo(c) {
 function whySelected(stop) {
   if (!stop) return 'The plan charges here.';
   const stops = selectedPlan.stops;
-  const cheapest = Math.min(...stops.map(st => st.price_per_kwh));
+  const largest = Math.max(...stops.map(st => st.kwh_purchased));
   const next = stops[stops.indexOf(stop) + 1];
   const reserve = lastRequest.min_charger_soc ?? 10;
   const bought = `${Math.round(stop.arrival_soc)}% → ${Math.round(stop.departure_soc)}% (${stop.kwh_purchased.toFixed(1)} kWh) for ${money(stop.cost)}`;
-  if (stop.price_per_kwh <= cheapest + 0.0005 && stops.length > 1) {
-    return `Cheapest rate on this trip ($${stop.price_per_kwh.toFixed(2)}/kWh), so the plan buys the most here: ${bought}.`;
+  if (stop.kwh_purchased === largest && stops.length > 1) {
+    return `The plan buys the most here. ${bought}.`;
   }
-  if (next && next.price_per_kwh < stop.price_per_kwh - 0.0005) {
+  if (next && next.arrival_soc <= reserve + 1 && next.price_per_kwh < stop.price_per_kwh - 0.0005) {
     return `Short top-up: just enough to reach ${esc(stationName(next.station_name))} at $${next.price_per_kwh.toFixed(2)}/kWh with your ${reserve}% reserve. ${bought}.`;
   }
-  return `Best price reachable at ${fmtClock(stop.arrival_time)} ($${stop.price_per_kwh.toFixed(2)}/kWh): ${bought}.`;
+  return `Planned charge at ${fmtClock(stop.arrival_time)} ($${stop.price_per_kwh.toFixed(2)}/kWh): ${bought}.`;
 }
 function whyChip(info) { return `<span class="why-chip ${info.tone}"><i></i>${esc(info.label)}</span>`; }
 function whatIfHtml(c) {
@@ -756,7 +844,7 @@ function chargerPopupHtml(c) {
   const canAsk = c.eligible && !c.user_excluded && explanations[c.station_id] && explanations[c.station_id].verdict !== 'used';
   return `<div class="popup-head"><b>${esc(c.station_name)}</b>${whyChip(info)}</div>
     <div class="muted">${esc(c.address)}</div>
-    <div class="muted">${c.corridor_distance_miles.toFixed(1)} mi from route${c.detour_minutes == null ? '' : ` · ~${Math.round(c.detour_minutes)} min detour`} · ${esc(STATUS_LABELS[c.pricing_status])} pricing</div>
+    <div class="muted">${c.corridor_distance_miles.toFixed(1)} mi from route${c.detour_minutes == null ? '' : ` · ~${Math.round(c.detour_minutes)} min detour`} · ${esc(priceLabel(c))} pricing</div>
     ${priceScheduleHtml(c.pricing, c.pricing_status, explanations[c.station_id]?.pass_time)}
     <div class="why-text">${info.text}</div>
     ${canAsk ? `<div class="whatif" data-whatif-for="${esc(c.station_id)}">${whatIfHtml(c)}</div>` : ''}`;
@@ -767,11 +855,17 @@ async function loadExplanations(plan) {
   if (!tripData?.trip_id || !plan) return;
   try {
     const {route_geometry, ...lean} = plan;
-    const response = await fetch(`/api/trips/${encodeURIComponent(tripData.trip_id)}/explain`, {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({plan: lean}),
-    });
-    if (!response.ok || token !== explainToken) return;
-    explanations = (await response.json()).chargers || {};
+    let result = typeof localExplanation === 'function' &&
+      await localExplanation(tripData,lean).catch(() => null);
+    if (!result) {
+      const response = await apiFetch(`/api/trips/${encodeURIComponent(tripData.trip_id)}/explain`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({plan: lean}),
+      });
+      if (!response.ok) return;
+      result = (await response.json()).chargers;
+    }
+    if (token !== explainToken) return;
+    explanations = result || {};
     renderStations();
     drawChargerMarkers();
   } catch (_) { /* Explanations are optional. */ }
@@ -783,11 +877,17 @@ async function runWhatIf(stationId) {
   reopen();
   try {
     const {route_geometry, ...lean} = selectedPlan;
-    const response = await fetch(`/api/trips/${encodeURIComponent(tripData.trip_id)}/what-if`, {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({plan: lean, station_id: stationId}),
-    });
-    const data = await response.json();
-    whatIfResults.set(key, response.ok ? data : {error: data.detail || 'Comparison failed.'});
+    const local = typeof localWhatIf === 'function' &&
+      await localWhatIf(tripData,lean,stationId).catch(() => null);
+    if (local) {
+      whatIfResults.set(key,local);
+    } else {
+      const response = await apiFetch(`/api/trips/${encodeURIComponent(tripData.trip_id)}/what-if`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({plan: lean, station_id: stationId}),
+      });
+      const data = await response.json();
+      whatIfResults.set(key, response.ok ? data : {error: data.detail || 'Comparison failed.'});
+    }
   } catch (error) {
     whatIfResults.set(key, {error: 'Comparison failed.'});
   }
@@ -812,14 +912,15 @@ function costColor(t) {
 function renderTimeline() {
   const section = document.getElementById('departures');
   const options = tripData.departure_options || [];
-  section.hidden = !options.length;
-  if (!options.length) return;
+  section.hidden = options.length < 2;
+  if (section.hidden) return;
   const costs = options.map(o => o.charging_cost);
   const lo = Math.min(...costs), hi = Math.max(...costs), span = Math.max(0.01, hi - lo);
   const selectedIndex = Math.max(0, options.findIndex(o => o.departure_time === selectedPlan?.departure_time));
   const bars = options.map((o, i) => {
     const t = (o.charging_cost - lo) / span;
-    return `<button type="button" class="bar ${i === selectedIndex ? 'selected' : ''}" data-index="${i}" style="--h:${Math.round(55 + t * 45)}%;--c:${costColor(t)}" title="${fmtClock(o.departure_time)} · ${money(o.charging_cost)} · ${fmtMinutes(o.total_minutes)}" aria-label="Depart ${fmtClock(o.departure_time)}, ${money(o.charging_cost)}"></button>`;
+    const risk = stressRows(o).some(r => r.projected < 5) ? ' · ⚠ Low margin' : '';
+    return `<button type="button" class="bar ${i === selectedIndex ? 'selected' : ''}" data-index="${i}" style="--h:${Math.round(55 + t * 45)}%;--c:${costColor(t)}" title="${fmtClock(o.departure_time)}${risk} · ${money(o.charging_cost)} · ${fmtMinutes(o.total_minutes)}" aria-label="Depart ${fmtClock(o.departure_time)}${risk}, ${money(o.charging_cost)}"></button>`;
   }).join('');
   const hourly = options.map((o, i) => ({o, i})).filter(({o}) => new Date(o.departure_time).getMinutes() === 0);
   const step = Math.ceil(hourly.length / 13) || 1;
@@ -904,7 +1005,7 @@ function renderStations() {
   if (!all.length) return;
   const stopById = new Map((selectedPlan?.stops || []).map(st => [st.station_id, st]));
   const rows = stationRows();
-  const priced = all.filter(c => c.pricing_status !== 'unknown').length;
+  const priced = all.filter(c => ['verified','cached','captured'].includes(c.pricing_status) && c.pricing?.bands?.length && c.pricing.kind !== 'estimate').length;
   const inPlan = all.filter(c => stopById.has(c.station_id)).length;
   const body = rows.map((c, i) => {
     const stop = stopById.get(c.station_id);
@@ -917,7 +1018,7 @@ function renderStations() {
     const manual = needsPrice
       ? `<div class="my-price"><a class="tesla-check" href="${esc(findusUrl(c.station_id))}" target="${esc(teslaTab(`x${c.station_id}`))}" data-check="${esc(c.station_id)}" title="${helperVersion ? 'Opens Tesla; the helper grabs the price and updates your plan' : 'Opens the station on Tesla'}">Check on Tesla ↗</a><span><input type="number" min="0.01" max="2" step="0.01" placeholder="$/kWh" aria-label="Price for ${esc(c.station_name)}"><button type="button" class="my-price-btn" data-my-price="${esc(c.station_id)}">Use</button></span></div>`
       : mine ? `<b class="price-now">$${Number(mine.price).toFixed(2)}</b><small>Yours · <button type="button" class="link-btn" data-clear-price="${esc(c.station_id)}">clear</button></small>` : '';
-    const priceCell = manual || `<b class="price-now">${now != null ? `$${now.toFixed(2)}` : (priceRange(c.pricing) || '—')}</b><small>${esc(STATUS_LABELS[status] || status)}${now != null && (c.pricing?.kind === 'time_of_use' || c.pricing?.unit === 'minute') ? ` · ${priceRange(c.pricing)}` : ''}</small>`;
+    const priceCell = manual || `<b class="price-now">${now != null ? `$${now.toFixed(2)}` : (priceRange(c.pricing) || '—')}</b><small>${esc(status === 'excluded' ? 'Excluded' : priceLabel(c))}${now != null && (c.pricing?.kind === 'time_of_use' || c.pricing?.unit === 'minute') ? ` · ${priceRange(c.pricing)}` : ''}</small>`;
     const open = c.station_id === openStation ? ' open' : '';
     const pinned = c.station_id === pinnedStation ? ' pinned' : '';
     return `<tr class="station-row${open}${pinned}${stop ? ' on-route' : ''}${c.user_excluded ? ' excluded' : ''}" data-id="${esc(c.station_id)}" tabindex="0" aria-expanded="${Boolean(open)}">
@@ -1015,14 +1116,20 @@ function planSequence(p) {
 }
 function renderPlans() {
   const section = document.getElementById('plans');
-  if (tripData.plans.length < 2) { section.innerHTML = ''; return; }
-  section.innerHTML = `<h2>Other useful plans</h2><div class="plan-grid">${tripData.plans.map((p, i) => `
+  const cards = [...tripData.plans];
+  const at = selectedPlan?.departure_time;
+  const cheaper = tripData.stop_alternatives?.find(p => p.departure_time === at);
+  if (cheaper && !cards.some(p=>p.departure_time === at && p.category === 'LOWER COST')) {
+    cards.unshift(tripData.departure_options.find(p=>p.departure_time === at), cheaper);
+  }
+  if (cards.length < 2) { section.innerHTML = ''; return; }
+  section.innerHTML = `<h2>Other useful plans</h2><div class="plan-grid">${cards.map((p, i) => `
     <button type="button" class="plan-card ${planKey(p) === planKey(selectedPlan) ? 'selected' : ''}" data-index="${i}">
-      <span class="cat">${esc(CATEGORY_LABELS[p.category] || p.category)}</span>
+      <span class="cat">${esc(planTitle(p) || p.category)}</span>
       <span class="price">${money(p.charging_cost)}</span>
       <span class="line">Leave ${fmtDayTime(p.departure_time)} · ${fmtMinutes(p.total_minutes)} · ${p.stops.length} ${p.waypoints?.length ? 'charge' : 'stop'}${p.stops.length === 1 ? '' : 's'}<br>${planSequence(p)}</span>
     </button>`).join('')}</div>`;
-  section.querySelectorAll('.plan-card').forEach(el => el.addEventListener('click', () => selectPlan(tripData.plans[Number(el.dataset.index)])));
+  section.querySelectorAll('.plan-card').forEach(el => el.addEventListener('click', () => selectPlan(cards[Number(el.dataset.index)])));
 }
 
 function selectPlan(plan) {
@@ -1031,6 +1138,7 @@ function selectPlan(plan) {
   loadExplanations(plan);
   updateSummary(plan.departure_time);
   renderRecommended(plan);
+  renderNextCharge(plan);
   drawMap(plan);
   renderTimeline();
   renderStations();
@@ -1059,7 +1167,7 @@ function displayTripData(data, plan = data.plans?.[0]) {
 
 function renderReplayValidation(replay) {
   const section = document.getElementById('replay-validation');
-  if (!replay) { section.innerHTML = ''; return; }
+  if (!replay || !lastRequest?.replay_scenario) { section.innerHTML = ''; return; }
   const costDelta = replay.cost_delta >= 0 ? `${money(replay.cost_delta)} more` : `${money(Math.abs(replay.cost_delta))} less`;
   section.innerHTML = `<article class="panel replay-card"><h2>Recent-trip reproduction result</h2><p>A validation run using the four rates observed on October 2 — not a recommendation based on old prices.</p>
     <div class="replay-metrics"><div><b>${money(replay.actual_cost)}</b><span>actual trip charging</span></div><div><b>${money(replay.modeled_cost)}</b><span>modeled at the same departure</span></div><div><b>${costDelta}</b><span>model difference</span></div><div><b>${replay.actual_kwh.toFixed(1)} kWh</b><span>actual purchased</span></div><div><b>${replay.modeled_kwh.toFixed(1)} kWh</b><span>modeled purchased</span></div></div>
@@ -1085,7 +1193,7 @@ function updateProgressPanel(state) {
 async function pollProgress(progressId, token) {
   while (token === progressPollToken) {
     try {
-      const response = await fetch(`/api/trip/progress/${encodeURIComponent(progressId)}`, {cache:'no-store'});
+      const response = await apiFetch(`/api/trip/progress/${encodeURIComponent(progressId)}`, {cache:'no-store'});
       if (response.ok) {
         const state = await response.json();
         if (token !== progressPollToken) return;
@@ -1097,25 +1205,85 @@ async function pollProgress(progressId, token) {
   }
 }
 
+/* Failures stay visible at the top, and never erase the last good plan. */
+let planMadeAt = null, stalePlan = false;
+function showTripAlert(message, retry) {
+  const panel = field('trip-alert');
+  panel.innerHTML = `<p>${esc(message)}</p><button type="button" class="primary-btn">Try again</button>`;
+  panel.querySelector('button').onclick = retry;
+  panel.hidden = false;
+  panel.scrollIntoView({block:'start'});
+}
+function savedPlanLabel() { return `Saved plan${planMadeAt ? ` from ${new Date(planMadeAt).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'})}` : ''}`; }
+function tripErrorText(error) {
+  if (navigator.onLine === false || error.name === 'TimeoutError' || /failed to fetch|networkerror|load failed/i.test(error.message)) return 'No connection to TeslaFare.';
+  if (/planner busy/i.test(error.message)) return 'The TeslaFare server is busy. Your trip details are fine.';
+  return `Could not plan this trip: ${error.message}`;
+}
+// A road can't be shorter than the straight line. If it is, the place was matched wrongly.
+function impossibleRoute(trip) {
+  const a = trip.origin?.coordinate, b = trip.destination?.coordinate, road = trip.base_route?.distance_miles;
+  if (!a || !b || !Number.isFinite(road)) return false;
+  const rad = Math.PI / 180;
+  const h = Math.sin((b.lat - a.lat) * rad / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin((b.lon - a.lon) * rad / 2) ** 2;
+  return 7917.5 * Math.asin(Math.sqrt(h)) > road * 1.05 + 5;
+}
+async function planInBrowser(request) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await browserTrip(request); }
+    catch (error) {
+      if (attempt >= 2 || !/planner busy/i.test(error.message)) throw error;
+      updateProgressPanel({message:'Server is busy, trying again…'});
+      await new Promise(resolve => setTimeout(resolve, 2000 * (attempt + 1)));
+    }
+  }
+}
+
 async function runTrip(payload) {
+  const previous = tripData && selectedPlan ? {trip:tripData, plan:selectedPlan, request:lastRequest} : null;
+  field('trip-alert').hidden = true;
   const button = document.querySelector('#trip-form button[type=submit]');
+  if (payload.leave_now) {
+    field('recommended').textContent = 'Checking the route from your starting point…';
+    field('share-trip').hidden = true;
+  }
   const status = document.getElementById('status');
   button.disabled = true;
+  document.getElementById('next-charge').hidden = true;
   const progressId = `trip_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   lastRequest = {...payload, excluded_station_ids: payload.excluded_station_ids || [], progress_id: progressId};
   const token = ++progressPollToken;
   updateSummary();
   status.textContent = '';
   updateProgressPanel({message:'Calculating the base route and finding nearby Superchargers…'});
+  if (payload.leave_now && !document.body.classList.contains('trip-live')) field('progress').scrollIntoView({block:'start'});
   pollProgress(progressId, token);
   document.getElementById('warnings').innerHTML = '';
   try {
-    const response = await fetch('/api/trip', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(lastRequest)});
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || 'Trip request failed');
+    let data;
+    if (typeof browserTrip === 'function' && window.Worker) {
+      try { data = await planInBrowser(lastRequest); }
+      catch (error) {
+        if (lastRequest.leave_now) throw error;
+        console.warn('Using reference planner', error);
+        updateProgressPanel({stage:'optimizing',message:'Retrying with server planner…'});
+      }
+    }
+    if (!data && lastRequest.leave_now) throw Error('Leave now needs a browser with Web Workers and the current TeslaFare API.');
+    if (!data) {
+      const response = await apiFetch('/api/trip', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(lastRequest)});
+      data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Trip request failed');
+    }
+    if (impossibleRoute(data)) throw new Error(`no road route found from ${data.origin.label} to ${data.destination.label}. Check From and To.`);
     ++progressPollToken;
     updateProgressPanel({stage:'complete', complete:true});
     tripData = data;
+    planMadeAt = Date.now();
+    stalePlan = false;
+    if (!lastRequest.replay_scenario && field('live-mode') && priceSession) {
+      rememberSession(priceSession);
+    }
     openStation = pinnedStation = null;
     status.textContent = `Base route ${data.base_route.distance_miles.toFixed(1)} mi · ${data.candidate_chargers} nearby chargers · ${data.pricing_available} priced · ${data.departures_tested} departure times tested`;
     document.getElementById('warnings').innerHTML = data.warnings.map(w => `<div class="warning">${esc(w)}</div>`).join('');
@@ -1124,20 +1292,39 @@ async function runTrip(payload) {
     renderMissing();
     refreshPriceSession();
     const best = data.plans[0];
+    if (!best && lastRequest.leave_now) showNoLiveRoute();
     if (best) {
       toggleForm(false);
       selectPlan(best);
     } else {
       selectedPlan = null;
-      document.getElementById('recommended').innerHTML = '<h2 class="kicker">Recommended departure</h2><div class="empty-state"><p>No feasible charging plan was found. Try a higher starting battery or include more stations.</p></div>';
+      if (lastRequest.leave_now) field('recommended').textContent = 'Use Tesla navigation to verify available charging before continuing.';
+      else document.getElementById('recommended').innerHTML = '<h2 class="kicker">Recommended departure</h2><div class="empty-state"><p>No feasible charging plan was found. Try a higher starting battery or include more stations.</p></div>';
       drawMap(null);
       renderTimeline();
       renderStations();
       renderPlans();
     }
+    if (typeof tripModePlanned === 'function') tripModePlanned(data, best, payload);
   } catch (error) {
     ++progressPollToken;
-    updateProgressPanel({stage:'error', message:`Trip calculation failed: ${error.message}`, complete:true});
+    console.error('Trip failed', error);
+    field('progress').hidden = true;
+    let message = tripErrorText(error);
+    if (typeof tripModeFailed === 'function' && tripModeFailed(message)) return;
+    if (previous && tripData === previous.trip) {
+      lastRequest = previous.request;
+      stalePlan = true;
+      toggleForm(false);
+      selectPlan(previous.plan);
+      // The form holds the trip that failed. The header must describe the plan on screen.
+      field('sum-from').textContent = placeText(previous.request.from_location) || '—';
+      field('sum-to').textContent = placeText(previous.request.to_location) || '—';
+      field('sum-soc').textContent = `${previous.plan.starting_soc}%`;
+      setBattery(field('sum-battery-icon'), previous.plan.starting_soc);
+      message += ` Showing your ${savedPlanLabel().toLowerCase()}. Battery and location are not updated.`;
+    } else if (payload.leave_now) field('recommended').textContent = 'No plan yet. Use Tesla navigation if you need a charger now.';
+    showTripAlert(message, () => runTrip(payload));
   } finally {
     button.disabled = false;
   }
@@ -1167,9 +1354,219 @@ document.getElementById('stations').addEventListener('click', event => {
   runTrip({...lastRequest, price_overrides: myPricesPayload(prices)});
 });
 
+const field = id => document.getElementById(id);
+const DRIVER_PREFS = 'teslafare.driver.v1';
+const PRICE_HISTORY = 'teslafare.lastPriceSession';
+function recentSessions() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PRICE_HISTORY));
+    return (Array.isArray(saved) ? saved : [saved]).filter(entry =>
+      entry && /^[a-zA-Z0-9_]{8,64}$/.test(entry.id) && Date.now()-entry.at < 86400000).slice(0,8);
+  } catch (_) { return []; }
+}
+function rememberSession(id) {
+  const history = recentSessions().filter(entry => entry.id !== id);
+  history.unshift({at:Date.now(),id});
+  try {localStorage.setItem(PRICE_HISTORY, JSON.stringify(history.slice(0,8)));} catch (_) {}
+}
+const preferenceFields = ['vehicle-profile','observed','custom-battery-kwh','custom-whmi','custom-peak-kw',
+  'fallback-price','min-charger-soc','destination-soc','setup-min','stop-saving'];
+let priorStops = [];
+function readDriver() {
+  try { return JSON.parse(localStorage.getItem(DRIVER_PREFS)); } catch (_) { return null; }
+}
+function rememberDriver() {
+  const prefs = Object.fromEntries(preferenceFields.map(id => [id,field(id).value]));
+  const destination = field('to').value.trim();
+  if (!/^[-+0-9.]+,\s*[-+0-9.]+$/.test(destination)) prefs.to = destination;
+  prefs.margin = field('prefer-margin').checked;
+  prefs.cache = field('use-charger-cache').checked;
+  prefs.saved = Date.now();
+  prefs.quick = liveMode;
+  try {
+    localStorage.setItem(DRIVER_PREFS,JSON.stringify(prefs));
+    field('forget-driver').hidden = false;
+  } catch (_) { field('driver-summary').textContent = 'Browser storage unavailable. Settings apply to this tab only.'; }
+}
+function restoreDriver() {
+  const prefs = readDriver();
+  if (!prefs) return;
+  for (const id of preferenceFields) {
+    const el = field(id);
+    if (typeof prefs[id] !== 'string') continue;
+    const old = el.value;
+    el.value = prefs[id];
+    if (!el.validity.valid || (!el.value && id !== 'observed')) el.value = old;
+  }
+  field('prefer-margin').checked = prefs.margin !== false;
+  if (typeof prefs.cache === 'boolean') field('use-charger-cache').checked = prefs.cache;
+  field('forget-driver').hidden = false;
+  if (prefs.quick) setLive(true);
+  if (prefs.to && Date.now()-prefs.saved < 86400000) field('to').value = prefs.to;
+  else if (prefs.quick) {
+    field('to').value = '';
+    delete prefs.to;
+    try {localStorage.setItem(DRIVER_PREFS, JSON.stringify(prefs));} catch (_) {}
+  }
+  driverSummary();
+}
+function driverSummary() {
+  if (!field('driver-summary')) return;
+  const car = field('vehicle-profile').selectedOptions[0];
+  const rate = field('observed').value || (car.value === 'custom' ? field('custom-whmi').value : car.dataset.whmi);
+  field('driver-summary').textContent = liveMode ? car.text + ' · ' + rate + ' Wh/mi · ' + field('min-charger-soc').value + '% reserve · Check your destination. Preferences and destination are remembered on this device.' : '';
+}
+function quickSettings(expanded) {
+  field('trip-form').classList.toggle('quick-trip', liveMode && !expanded);
+  field('quick-settings').setAttribute('aria-expanded',String(expanded));
+  field('quick-settings').textContent = expanded ? 'Fewer settings' : 'More settings';
+  field('range-field').hidden = !liveMode || !expanded;
+  driverSummary();
+}
+field('quick-settings')?.addEventListener('click', () => quickSettings(field('quick-settings').getAttribute('aria-expanded') !== 'true'));
+field('forget-driver')?.addEventListener('click', () => {
+  try {
+    localStorage.removeItem(DRIVER_PREFS);
+    localStorage.removeItem(PRICE_HISTORY);
+    localStorage.removeItem(SAVED_TRIP_KEY);
+    location.replace('/');
+  } catch (_) {field('driver-summary').textContent = 'Browser storage is unavailable.';}
+});
+field('min-charger-soc').addEventListener('input',driverSummary);
+field('trip-form').addEventListener('invalid', e => {
+  if (liveMode && e.target.closest('.quick-trip') && !e.target.getClientRects().length) quickSettings(true);
+}, true);
+let liveMode = false;
+let locating = false;
+let priorOrigin, priorBattery;
+function setLive(active) {
+  if (locating || active === liveMode) return;
+  liveMode = active;
+  document.body.classList.toggle('leave-now', active);
+  const battery = field('starting-soc');
+  if (active) {
+    if (replayScenario) field('load-replay').click();
+    if (field('to').value === field('to').defaultValue && !readDriver()?.to) field('to').value = '';
+    priorStops = stopsState;
+    stopsState = [];
+    renderStopsEditor();
+    priorOrigin = field('from').value;
+    priorBattery = battery.value;
+    field('from').value = '';
+    battery.value = '';
+    battery.placeholder = 'Current %';
+  } else {
+    stopsState = priorStops;
+    renderStopsEditor();
+    field('from').value = priorOrigin;
+    battery.value = priorBattery;
+  }
+  field('live-mode').textContent = active ? 'Scheduled trip' : 'Leave now · Use my location';
+  field('quick-settings').hidden = !active;
+  quickSettings(false);
+  field('remaining').value = '';
+  field('live-mode').setAttribute('aria-pressed', String(active));
+  field('gps').hidden = !active;
+  field('remaining').disabled = !active;
+  field('desired-departure').parentElement.hidden = active;
+  field('load-replay').hidden = field('replay-mode').hidden = active;
+  field('trip-form').querySelector('[type=submit]').textContent = active ? 'Start trip' : 'Plan trip';
+  field('gps-note').textContent = active
+    ? 'While parked, use GPS once or enter your location in From. Enter current battery %. Keep only upcoming stops. Add a town or exit to guide your route. Planning sends coordinates to the server and routing services.'
+    : 'Already on the road? Find your next charging stop while parked.';
+  updateSummary();
+}
+field('live-mode')?.addEventListener('click', () => {
+  setLive(!liveMode);
+  if (liveMode) field('gps').click();
+});
+field('gps')?.addEventListener('click', () => {
+  if (locating) return;
+  field('starting-soc').value = '';
+  field('remaining').value = '';
+  const finish = message => {
+    locating = field('gps').disabled = field('live-mode').disabled = field('from').readOnly = false;
+    field('gps-note').textContent = message;
+  };
+  const failed = () => { finish('Location unavailable. Type a nearby address, town or coordinates in From.'); field('from').focus(); };
+  field('from').value = '';
+  if (!navigator.geolocation) return failed();
+  locating = field('gps').disabled = field('live-mode').disabled = field('from').readOnly = true;
+  field('gps-note').textContent = 'Getting a one-time location…';
+  navigator.geolocation.getCurrentPosition(({coords}) => {
+    field('from').value = coords.latitude.toFixed(5) + ', ' + coords.longitude.toFixed(5);
+    finish(`Location accuracy about ${Math.ceil(coords.accuracy)} m. Verify your starting point and battery before planning. Add an upcoming exit or town to guide the route.`);
+    field(field('to').value ? 'starting-soc' : 'to').focus();
+  }, failed, {enableHighAccuracy:true, timeout:15000, maximumAge:0});
+});
+function tripPlaces() {
+  const to = tripData.destination?.label;
+  return to ? `<p class="muted">Going to ${esc(to)}. Not right? Tap Edit trip.</p>` : '';
+}
+function foldFar(rows, line) {
+  const far = rows.filter(s => s.arrival_soc <= 0);
+  const near = rows.filter(s => s.arrival_soc > 0);
+  if (!rows.length) return '';
+  return (near.map(line).join('') || '<p class="warning">No Supercharger is within modeled range. Check Tesla navigation or find closer charging.</p>') +
+    (far.length ? `<details><summary>Show ${far.length} out of range</summary>${far.map(line).join('')}</details>` : '');
+}
+function showNoLiveRoute() {
+  const panel = field('next-charge');
+  panel.hidden = false;
+  const rows = tripData.escape_options || [];
+  panel.innerHTML = `<h2>No complete route with this reserve</h2>
+    <p>Nearby Superchargers in all directions, including backtracking. Verify in Tesla navigation. Stations below reserve are warnings, not recommendations.</p>
+    ${tripPlaces()}
+    ${foldFar(rows, s => {
+      const high = s.arrival_soc - 0.12 * (lastRequest.starting_soc - s.arrival_soc);
+      const label = s.arrival_soc <= 0 ? 'Out of range' : s.arrival_soc < lastRequest.min_charger_soc ? 'Below reserve' : high < lastRequest.min_charger_soc ? 'May fall below reserve' : 'Within modeled reserve';
+      return `<p><b>${esc(s.name)}</b> · ${s.miles.toFixed(1)} road mi · ${label}${s.arrival_soc > 0 ? ` · ${s.arrival_soc.toFixed(1)}% projected · ${high > 0 ? high.toFixed(1) + '%' : 'out of range'} at +12% use` : ''}</p>`;
+    }) || '<p>Road distances unavailable. Check Tesla navigation.</p>'}`;
+  if (!document.body.classList.contains('trip-live')) panel.scrollIntoView({block:'start'});
+}
+function renderNextCharge(plan) {
+  const panel = field('next-charge');
+  panel.hidden = !lastRequest?.leave_now;
+  if (panel.hidden) return;
+  const s = plan.stops[0];
+  const v = tripData.vehicle_assumptions;
+  const reserve = Math.max(plan.reserve_floor || 0, v.min_charger_soc);
+  const range = Math.floor(Math.max(0, plan.starting_soc - reserve) * v.battery_usable_kwh * 10 / v.highway_wh_per_mile);
+  const station = s && chargerById(s.station_id);
+  const high = s ? s.arrival_soc - .12 * (plan.starting_soc - s.arrival_soc) : stressRows(plan).at(-1).projected;
+  const risk = high < 5;
+  const margin = tripData.plans.find(p => p.category === 'MORE MARGIN');
+  const showMargin = margin && margin !== plan && stressRows(plan).some(r => r.projected < 5);
+  panel.innerHTML = `${stalePlan ? `<p class="warning"><b>${savedPlanLabel()}.</b> Battery and location not updated.</p>` : ''}<h2 class="kicker">${s ? risk ? 'Low margin · verify before leaving' : 'Next Supercharger' : risk ? 'Low arrival margin · check Tesla navigation' : 'Destination within modeled range'}</h2>
+    ${s ? `<h3>${esc(s.station_name)} · ${s.miles_from_start ?? '—'} mi ahead</h3>
+      <div class="nc-big"><div><b>~${Math.round(s.arrival_soc)}%</b><span>on arrival</span></div><div><b>${Math.ceil(s.departure_soc)}%</b><span>charge to</span></div><div><b>${fmtMinutes(s.charging_minutes)}</b><span>charging</span></div></div>
+      <p>${money(s.cost)} at $${s.price_per_kwh.toFixed(2)}/kWh ${s.price_is_estimate ? '(fallback estimate)' : '(' + esc(priceLabel(station)) + ', verify in car)'}</p>
+      ${s.rate_boundary ? '<p class="warning">Rate change near arrival. Verify before plugging in.</p>' : ''}
+      <a class="primary-btn nc-go" href="${esc(googleMapsUrl(s.coordinate))}" target="_blank" rel="noopener">Directions to charger</a>` : ''}
+    <p class="${risk ? 'warning' : 'muted'}">At 12% higher use, projected arrival is ${high <= 0 ? 'out of range' : high.toFixed(1) + '%'}. ${planBadge(plan) ? 'Check the actual rate before relying on savings.' : ''}</p>
+    <details><summary>Range and trip notes</summary>${tripPlaces()}
+    <p class="muted">${s && station?.detour_minutes != null ? `~${Math.round(station.detour_minutes * 2)} min extra driving. ` : ''}~${range} mi before ${reserve}% reserve at ${Math.round(v.highway_wh_per_mile)} Wh/mi. Confirm reachability in Tesla navigation. Location and battery are a snapshot.</p></details>
+    <button type="button" class="ghost-btn">Update location and battery</button>
+    ${showMargin ? `<button type="button" class="ghost-btn" id="choose-margin">More reserve · ${money(margin.charging_cost)}</button>` : ''}`;
+  if (showMargin) field('choose-margin').onclick = () => selectPlan(margin);
+  panel.querySelector('button').onclick = () => {
+    toggleForm(true);
+    setLive(true);
+    field('from').value = field('starting-soc').value = field('remaining').value = '';
+    panel.hidden = true;
+    field('trip-form').scrollIntoView({block:'start'});
+    field('gps').click();
+  };
+}
+
 document.getElementById('trip-form').addEventListener('submit', event => {
   event.preventDefault();
+  if (locating) return;
+  clearTimeout(replanTimer);
   const request = {
+    ...(field('observed') ? {observed_wh_per_mile:replayScenario ? 0 : Number(field('observed').value),
+      setup_minutes:Number(field('setup-min').value), min_stop_saving:Number(field('stop-saving').value)} : {}),
+    ...(liveMode ? {leave_now:true, remaining_miles:Number(field('remaining').value)} : {}),
     from_location:document.getElementById('from').value,
     to_location:document.getElementById('to').value,
     stops:replayScenario ? [] : stopsPayload(),
@@ -1182,16 +1579,24 @@ document.getElementById('trip-form').addEventListener('submit', event => {
     custom_highway_wh_per_mile:document.getElementById('vehicle-profile').value === 'custom' ? Number(document.getElementById('custom-whmi').value) : null,
     custom_peak_charge_kw:document.getElementById('vehicle-profile').value === 'custom' ? Number(document.getElementById('custom-peak-kw').value) : null,
     use_charger_cache:document.getElementById('use-charger-cache').checked,
-    desired_departure_time:document.getElementById('desired-departure').value || null,
-    departure_window_hours:12,
+    desired_departure_time:liveMode ? null : document.getElementById('desired-departure').value || null,
+    departure_window_hours:liveMode ? 0 : 12,
     replay_scenario:replayScenario,
     excluded_station_ids: [],
     price_overrides: myPricesPayload(),
     // A new trip gets a new price session; re-plans of this trip reuse it.
+    ...(field('live-mode') ? {
+      prefer_margin: field('prefer-margin').checked,
+      prior_price_sessions: !replayScenario && field('use-charger-cache').checked ?
+        recentSessions().map(entry => entry.id) : []
+    } : {}),
     price_session: (priceSession = newPriceSession())
   };
   sessionState = {};
-  saveLastTrip(request);
+  if (!replayScenario && field('live-mode')) rememberDriver();
+  if (!liveMode) saveLastTrip(request);
+  if (location.pathname.startsWith('/trip/')) history.replaceState(null, '', '/');
+  field('share-status').hidden = true;
   runTrip(request);
 });
 
@@ -1210,13 +1615,14 @@ document.getElementById('skip-pricing').addEventListener('click', async event =>
   if (!lastRequest?.progress_id) return;
   event.currentTarget.disabled = true;
   try {
-    await fetch(`/api/trip/progress/${encodeURIComponent(lastRequest.progress_id)}/skip-pricing`, {method: 'POST'});
+    await apiFetch(`/api/trip/progress/${encodeURIComponent(lastRequest.progress_id)}/skip-pricing`, {method: 'POST'});
   } catch (_) { /* The trip still finishes at the server's deadline. */ }
 });
 document.getElementById('edit-trip').addEventListener('click', () => toggleForm());
 document.getElementById('share-trip').addEventListener('click', async event => {
   if (!tripData || !selectedPlan) return;
   const button = event.currentTarget;
+  if (field('live-mode') && !confirm('Share the destination, stops and charging plan? The exact start and route line will be hidden.')) return;
   const label = button.querySelector('span');
   const status = document.getElementById('share-status');
   button.disabled = true;
@@ -1224,18 +1630,30 @@ document.getElementById('share-trip').addEventListener('click', async event => {
   status.hidden = true;
   status.classList.remove('error');
   try {
-    const response = await fetch('/api/shared-trips', {
+    const response = await apiFetch('/api/shared-trips', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({trip: tripData, selected_plan: selectedPlan, request: lastRequest || {}}),
     });
     const saved = await response.json();
     if (!response.ok) throw new Error(saved.detail || 'Could not create a share link');
+    saved.url = new URL('/trip/' + encodeURIComponent(saved.id), location.origin).href;
     let copied = false;
-    try { await navigator.clipboard.writeText(saved.url); copied = true; } catch (_) { /* The visible link is the fallback. */ }
+    // Some browsers leave this waiting for permission. The visible link is the fallback.
+    try { copied = await Promise.race([navigator.clipboard.writeText(saved.url).then(() => true), new Promise(done => setTimeout(done, 1000, false))]); } catch (_) {}
     status.innerHTML = `${copied ? '<b>Link copied.</b> ' : ''}<a href="${esc(saved.url)}">Open shared trip</a> &middot; available for 7 days. This link preserves the selected ${fmtDayTime(selectedPlan.departure_time)} departure.`;
+    if (navigator.share) {
+      const send = document.createElement('button');
+      send.type = 'button';
+      send.className = 'ghost-btn';
+      send.textContent = 'Send or save link';
+      send.onclick = () => navigator.share({title:'TeslaFare trip', url:saved.url}).catch(() => {});
+      status.append(document.createElement('br'), send);
+    }
     status.hidden = false;
+    status.scrollIntoView({block:'center'});
     history.replaceState(null, '', saved.url);
+    if (typeof tripModeShared === 'function') tripModeShared(saved.id);
   } catch (error) {
     status.textContent = error.message;
     status.classList.add('error');
@@ -1245,10 +1663,14 @@ document.getElementById('share-trip').addEventListener('click', async event => {
     label.textContent = 'Share trip';
   }
 });
-document.getElementById('open-settings').addEventListener('click', () => { toggleForm(true); document.getElementById('fallback-price').focus(); });
+document.getElementById('open-settings').addEventListener('click', () => { toggleForm(true); if (liveMode) quickSettings(true); document.getElementById('fallback-price').focus(); });
 document.getElementById('trip-form').addEventListener('input', () => { if (!tripData) updateSummary(); });
 document.getElementById('vehicle-profile').addEventListener('change', updateVehicleAssumption);
 document.getElementById('custom-battery-kwh').addEventListener('input', updateVehicleAssumption);
+field('observed')?.addEventListener('input', () => { updateVehicleAssumption(); driverSummary(); });
+field('vehicle-profile').addEventListener('change', () => {
+  if (field('observed')) {field('observed').value = ''; driverSummary();}
+});
 document.getElementById('custom-whmi').addEventListener('input', updateVehicleAssumption);
 document.getElementById('custom-peak-kw').addEventListener('input', updateVehicleAssumption);
 
@@ -1256,6 +1678,7 @@ const defaultDeparture = new Date(Date.now() + 60 * 60 * 1000);
 defaultDeparture.setMinutes(Math.ceil(defaultDeparture.getMinutes() / 30) * 30, 0, 0);
 document.getElementById('desired-departure').value = new Date(defaultDeparture.getTime() - defaultDeparture.getTimezoneOffset() * 60000).toISOString().slice(0,16);
 restoreLastTrip();
+if (field('live-mode') && !location.pathname.startsWith('/trip/')) restoreDriver();
 updateVehicleAssumption();
 setupStopsEditor();
 renderStopsEditor();
@@ -1263,23 +1686,38 @@ renderStopsEditor();
 async function loadSharedTrip() {
   const match = location.pathname.match(/^\/trip\/([0-9a-f-]{36})\/?$/i);
   if (!match) return;
+  try { if (JSON.parse(localStorage.getItem('teslafare.trip.v1'))?.shareId === match[1]) return; } catch (_) {}
   const footerStatus = document.getElementById('status');
   footerStatus.textContent = 'Loading shared trip...';
   try {
-    const response = await fetch(`/api/shared-trips/${encodeURIComponent(match[1])}`, {cache: 'no-store'});
+    const response = await apiFetch(`/api/shared-trips/${encodeURIComponent(match[1])}`, {cache: 'no-store'});
     const saved = await response.json();
     if (!response.ok) throw new Error(saved.detail || 'Could not load this shared trip');
     lastRequest = saved.request || {};
-    document.getElementById('from').value = lastRequest.from_location || saved.trip.origin.label;
+    if (field('prefer-margin')) field('prefer-margin').checked = lastRequest.prefer_margin !== false;
+    document.getElementById('from').value = lastRequest.from_location === 'Private start' ? '' : lastRequest.from_location || saved.trip.origin.label;
     document.getElementById('to').value = lastRequest.to_location || saved.trip.destination.label;
     stopsState = (lastRequest.stops || []).map(stop => ({location: stop.location, dwell: Number(stop.dwell_minutes) || 0}));
     renderStopsEditor();
+    for (const [id,key] of Object.entries({'vehicle-profile':'vehicle_profile_id','custom-battery-kwh':'custom_battery_usable_kwh','custom-whmi':'custom_highway_wh_per_mile','custom-peak-kw':'custom_peak_charge_kw','min-charger-soc':'min_charger_soc','destination-soc':'destination_soc','setup-min':'setup_minutes','stop-saving':'min_stop_saving'})) {
+      if (field(id) && lastRequest[key] != null && (id !== 'vehicle-profile' || [...field(id).options].some(o=>o.value===lastRequest[key]))) field(id).value = lastRequest[key];
+    }
+    if (field('observed')) field('observed').value = lastRequest.observed_wh_per_mile || '';
+    updateVehicleAssumption();
+    if (lastRequest.leave_now && field('live-mode')) {
+      setLive(true);
+      field('from').value = lastRequest.from_location;
+      field('observed').value = lastRequest.observed_wh_per_mile || '';
+      field('remaining').value = lastRequest.remaining_miles || '';
+    }
     if (lastRequest.starting_soc != null) document.getElementById('starting-soc').value = lastRequest.starting_soc;
     updateSummary(saved.selected_plan.departure_time);
     displayTripData(saved.trip, saved.selected_plan);
     footerStatus.textContent = `Saved trip · ${saved.trip.base_route.distance_miles.toFixed(1)} mi`;
     const shareStatus = document.getElementById('share-status');
-    shareStatus.textContent = `You are viewing a saved trip. This snapshot expires ${new Date(saved.expires_at).toLocaleString()}.`;
+    const past = Date.parse(saved.selected_plan.departure_time) < Date.now();
+    shareStatus.textContent = `${past ? 'Past departure. Edit the trip and replan before driving. ' : ''}You are viewing a saved trip. This snapshot expires ${new Date(saved.expires_at).toLocaleString()}.`;
+    if (typeof tripModeOffer === 'function') tripModeOffer(match[1]);
     shareStatus.hidden = false;
   } catch (error) {
     footerStatus.textContent = '';

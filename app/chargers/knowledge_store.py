@@ -16,6 +16,11 @@ class ChargerKnowledgeStore:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._count_cache = None
+
+    def _stamp(self):
+        stat = self.path.stat()
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
     def _read_unlocked(self) -> dict[str, Any]:
         if not self.path.exists():
@@ -34,6 +39,7 @@ class ChargerKnowledgeStore:
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         temporary.replace(self.path)
+        self._count_cache = self._stamp(), len(payload["chargers"])
 
     def remember_station(self, charger: Charger) -> None:
         self.remember_stations([charger])
@@ -42,9 +48,10 @@ class ChargerKnowledgeStore:
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             payload = self._read_unlocked()
+            dirty = False
             for charger in chargers:
                 record = payload["chargers"].setdefault(charger.location_id, {})
-                record.update({
+                fields = {
                     "location_id": charger.location_id,
                     "name": charger.name,
                     "coordinate": charger.coordinate.model_dump(),
@@ -53,9 +60,14 @@ class ChargerKnowledgeStore:
                     "stalls": charger.stalls,
                     "power_kw": charger.power_kw,
                     "tesla_url": charger.tesla_url,
-                    "station_updated_at": now,
-                })
-            self._write_unlocked(payload)
+                }
+                if any(record.get(k) != v for k, v in fields.items()):
+                    record.update(fields, station_updated_at=now)
+                    dirty = True
+            if dirty:
+                self._write_unlocked(payload)
+            elif self.path.exists():
+                self._count_cache = self._stamp(), len(payload["chargers"])
 
     def remember_pricing(self, charger: Charger, schedule: PricingSchedule, source: str | None = None) -> None:
         now = datetime.now(timezone.utc).isoformat()
@@ -82,14 +94,9 @@ class ChargerKnowledgeStore:
             self._write_unlocked(payload)
 
     def pricing(self, location_id: str) -> PricingSchedule | None:
-        with self._lock:
-            record = self._read_unlocked()["chargers"].get(location_id)
-        if not isinstance(record, dict) or not isinstance(record.get("pricing"), dict):
-            return None
-        try:
-            return PricingSchedule.model_validate(record["pricing"])
-        except (TypeError, ValueError):
-            return None
+        # One indexed read per file revision, not one full catalog scan per stop.
+        entry = self.price_index().get(location_id)
+        return entry[1].model_copy(deep=True) if entry else None
 
     def pricing_record(self, location_id: str) -> dict[str, Any]:
         """The raw saved price fields of one station (for the audit log's undo)."""
@@ -115,8 +122,7 @@ class ChargerKnowledgeStore:
         """id -> (pricing_updated_at, schedule) for every saved price. Cached until the file changes,
         so frequent checks from open planner tabs don't re-parse the whole store."""
         try:
-            stat = self.path.stat()
-            stamp = (stat.st_mtime_ns, stat.st_size)
+            stamp = self._stamp()
         except OSError:
             return {}
         cached = getattr(self, "_price_index_cache", None)
@@ -218,4 +224,9 @@ class ChargerKnowledgeStore:
 
     def count(self) -> int:
         with self._lock:
-            return len(self._read_unlocked()["chargers"])
+            if not self.path.exists():
+                return 0
+            stamp = self._stamp()
+            if not self._count_cache or self._count_cache[0] != stamp:
+                self._count_cache = stamp, len(self._read_unlocked()["chargers"])
+            return self._count_cache[1]

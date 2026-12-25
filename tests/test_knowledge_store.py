@@ -67,3 +67,18 @@ def test_manual_price_updates_known_station(tmp_path):
     assert store.remember_manual_pricing("manual-location", schedule) is True
     assert store.pricing("manual-location").bands[0].price_per_kwh == 0.37
     assert store.remember_manual_pricing("missing-location", schedule) is False
+
+
+def test_repeated_plans_reuse_prices_without_rewriting_catalog(tmp_path, monkeypatch):
+    store = ChargerKnowledgeStore(tmp_path / "sites.json")
+    station = Charger(id="1", location_id="a", name="A", coordinate=Coordinate(lat=1, lon=1))
+    store.remember_pricing(station, PricingSchedule(kind="flat", bands=[
+        PriceBand(start_minute=0, end_minute=0, price_per_kwh=.23)]))
+    stamp = store.path.stat().st_ino
+    store.remember_stations([station])
+    assert store.path.stat().st_ino == stamp
+    store.pricing("a").bands[0].price_per_kwh = 1.9
+    monkeypatch.setattr(store, "_read_unlocked", lambda: (_ for _ in ()).throw(AssertionError("extra read")))
+    assert store.pricing("a").bands[0].price_per_kwh == .23
+    assert store.pricing("absent") is None
+    assert store.count() == 1

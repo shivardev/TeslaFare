@@ -1,0 +1,25 @@
+teslaflare.blazingbane.com {
+	encode gzip
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options DENY
+	}
+	@api path /api/* /health /collector.user.js /collector/*
+	handle @api {
+		request_body {
+			max_size 8MB
+		}
+		reverse_proxy 127.0.0.1:8805 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle {
+		root * /srv/teslafare
+		header Cache-Control "no-cache"
+		@planner path / /index.html /trip/*
+		header @planner Content-Security-Policy "default-src 'self'; script-src 'self' https://unpkg.com/leaflet@1.9.4/dist/leaflet.js; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: https://tile.openstreetmap.org https://unpkg.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+		rewrite /trip/* /index.html
+		file_server
+	}
+}

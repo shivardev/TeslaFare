@@ -1,12 +1,19 @@
 <!doctype html>
 <html lang="en">
 <head>
+  {% if api_origin %}<meta name="teslafare-api" content="{{ api_origin }}">{% endif %}
+  <script src="/static/api.js"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Cache-Control" content="no-store, max-age=0">
+  <meta name="theme-color" content="#000000">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="TeslaFare">
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icon-180.png">
   <title>TeslaFare · Cost-first Supercharger road trips</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261008-32">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" media="print" onload="this.media='all'">
+  <link rel="stylesheet" href="/static/style.css?v=20261224-40">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"{% if not api_origin %} media="print" onload="this.media='all'"{% endif %}>
   <noscript><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"></noscript>
 </head>
 <body>
@@ -38,6 +45,12 @@
   </nav>
 
   <main>
+    <section id="trip-live" class="panel trip-live-panel" aria-label="Current trip" hidden></section>
+    <section id="trip-alert" class="trip-alert" role="alert" hidden></section>
+    <section id="progress" class="panel progress-panel" hidden>
+      <div class="progress-heading"><b id="progress-message">Starting…</b><span class="progress-right"><span id="progress-count"></span><button id="skip-pricing" class="link-btn" type="button" hidden>Use estimates for the rest</button></span></div>
+      <div class="bar-track"><span id="progress-bar"></span></div>
+    </section>
     <section class="trip-bar panel">
       <div class="trip-field">
         <svg class="ico muted"><use href="#i-pin"/></svg>
@@ -61,13 +74,28 @@
     </section>
 
     <form id="trip-form" class="panel trip-form">
+      {% if api_origin %}
+      <div style="grid-column:1/-1">
+        <button type="button" class="ghost-btn" id="live-mode" aria-pressed="false">Leave now · Use my location</button>
+        <button type="button" class="ghost-btn" id="gps" hidden>Use my location</button>
+        <button type="button" class="ghost-btn" id="quick-settings" hidden aria-expanded="false">More settings</button>
+        <button type="button" class="ghost-btn" id="forget-driver" hidden>Forget saved trip</button>
+        <small id="driver-summary"></small>
+        <small id="gps-note" role="status">While parked, use GPS once or type a starting point. Location goes to routing services when you plan.</small>
+      </div>
+      <label id="consumption-field">Recent consumption (Wh/mi)<input id="observed" type="number" inputmode="decimal" min="100" max="1000" step="any" placeholder="Optional, e.g. 280"><small>Watt-hours per mile from Trips, e.g. 200. Leave blank for the vehicle default.</small></label>
+      <label>Extra minutes per charge<input id="setup-min" type="number" min="0" max="60" value="5" required><small>Parking, plugging in and leaving</small></label>
+      <label>Minimum savings per extra stop ($)<input id="stop-saving" type="number" min="0" max="100" step="0.01" value="3" required><small>Compared at the same departure time</small></label>
+      <label class="check"><input id="prefer-margin" type="checkbox" checked><span>Prefer more battery reserve<small>When possible, keep at least 5% on arrival if energy use rises 12%. Lower-cost alternatives remain available.</small></span></label>
+      <label hidden id="range-field">Miles remaining on display<input id="remaining" type="number" min="1" max="1000" step="any" placeholder="Optional"><small>Only limits range if lower than the energy estimate.</small></label>
+      {% endif %}
       <div class="route-editor">
         <div class="route-row endpoint"><span class="route-letter origin">A</span><label>From<input id="from" value="Chattanooga, TN" required></label></div>
         <ol id="stops-list" class="stops-list" aria-label="Stops, visited in this order"></ol>
         <div class="route-add"><button id="add-stop" class="ghost-btn" type="button">+ Add stop</button><small>Stops are visited in exactly this order. Drag or use the arrows to reorder.</small></div>
         <div class="route-row endpoint"><span class="route-letter dest" id="to-letter">B</span><label>To<input id="to" value="Niagara Falls, NY" required></label></div>
       </div>
-      <label>Preferred departure<input id="desired-departure" type="datetime-local"><small>Compares six hours either side</small></label>
+      <label>Preferred departure<input id="desired-departure" type="datetime-local"><small>Origin local time · compares six hours either side</small></label>
       <label>Vehicle
         <select id="vehicle-profile">
           {%- for model, profiles in vehicle_groups %}
@@ -84,9 +112,9 @@
       <label class="custom-vehicle-field" hidden>Usable battery (kWh)<input id="custom-battery-kwh" type="number" value="75" min="20" max="200" step="0.1"><small>Usable capacity, not gross capacity</small></label>
       <label class="custom-vehicle-field" hidden>Highway efficiency (Wh/mi)<input id="custom-whmi" type="number" value="260" min="100" max="1000" step="1"><small>Use your observed highway average</small></label>
       <label class="custom-vehicle-field" hidden>Max charging speed (kW)<input id="custom-peak-kw" type="number" value="{{ custom_default_peak_kw | int }}" min="20" max="400" step="5"><small>Peak Supercharger power your car reaches</small></label>
-      <label>Starting battery %<input id="starting-soc" type="number" value="100" min="1" max="100" step="1" required><small>Battery level when you leave</small></label>
+      <label>Battery remaining %<input id="starting-soc" type="number" inputmode="numeric" value="100" min="1" max="100" step="1" required><small>Battery level when you leave</small></label>
       <div id="vehicle-assumption" class="vehicle-assumption wide" aria-live="polite"></div>
-      <label>Fallback $/kWh<input id="fallback-price" type="number" value="0.40" min="0.01" max="2" step="0.01" required><small>Used only when Tesla blocks pricing</small></label>
+      <label>Fallback $/kWh<input id="fallback-price" type="number" value="0.40" min="0.01" max="2" step="0.01" required><small>Used when no price is available</small></label>
       <label class="check"><input id="use-charger-cache" type="checkbox" checked><span>Use saved Supercharger data<small>Faster; saved prices may be stale</small></span></label>
       <label>Charger arrival reserve %<input id="min-charger-soc" type="number" value="10" min="0" max="50" step="1" required><small>Minimum battery at every charging stop</small></label>
       <label>Destination reserve %<input id="destination-soc" type="number" value="10" min="0" max="50" step="1" required><small>Minimum battery remaining at arrival</small></label>
@@ -97,6 +125,7 @@
       </div>
     </form>
 
+    <section id="next-charge" class="panel recommended" aria-live="polite" hidden></section>
     <div id="warnings"></div>
     <div id="share-status" class="share-status" role="status" aria-live="polite" hidden></div>
     <section id="missing-prices" class="panel missing-panel" hidden></section>
@@ -107,14 +136,9 @@
       <article id="recommended" class="panel recommended">
         <div class="empty-state">
           <h2 class="kicker">Recommended departure</h2>
-          <p>Enter a trip and press <b>Plan trip</b>. We compare every departure across the window and pick the cheapest charging plan.</p>
+          <p>Enter a trip and press <b>Plan trip</b>. We compare every departure across the window and balance low charging costs with fewer stops.</p>
         </div>
       </article>
-    </section>
-
-    <section id="progress" class="panel progress-panel" hidden>
-      <div class="progress-heading"><b id="progress-message">Starting…</b><span class="progress-right"><span id="progress-count"></span><button id="skip-pricing" class="link-btn" type="button" hidden>Use estimates for the rest</button></span></div>
-      <div class="bar-track"><span id="progress-bar"></span></div>
     </section>
 
     <section id="departures" class="panel timeline-panel" hidden></section>
@@ -127,6 +151,8 @@
     </footer>
   </main>
   <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script defer src="/static/app.js?v=20261008-32"></script>
+  {% if api_origin %}<script defer src="/static/browser-trip.js?v=40"></script>{% endif %}
+  <script defer src="/static/app.js?v=20261224-40"></script>
+  {% if api_origin %}<script defer src="/static/trip-mode.js?v=40"></script>{% endif %}
 </body>
 </html>

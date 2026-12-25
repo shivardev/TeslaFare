@@ -1,6 +1,8 @@
 <!doctype html>
 <html lang="en">
 <head>
+  {% if api_origin %}<meta name="teslafare-api" content="{{ api_origin }}">{% endif %}
+  <script src="/static/api.js"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TeslaFare · Price collector</title>
@@ -97,7 +99,7 @@
       try { localStorage.setItem(KEY_STORE, key); } catch (_) { /* private mode */ }
       const install = document.getElementById('install');
       // Path ends in .user.js so Tampermonkey/Violentmonkey offer to install it.
-      install.href = key ? `/collector/${encodeURIComponent(key)}/teslafare.user.js` : '/collector.user.js';
+      install.href = apiURL(key ? `/collector/${encodeURIComponent(key)}/teslafare.user.js` : '/collector.user.js');
       document.getElementById('key-status').textContent = keyRequired && !key ? 'Enter the key first' : '';
       if (keyRequired) document.getElementById('setup').open = !key;
     }
@@ -113,7 +115,7 @@
       document.getElementById('popup-hint').hidden = count === 1 || tabs.filter(Boolean).length === count;
       let data;
       try {
-        const response = await fetch(`/api/collector/next?count=${count}`, {headers: {'X-Collector-Key': key}, cache: 'no-store'});
+        const response = await apiFetch(`/api/collector/next?count=${count}`, {headers: {'X-Collector-Key': key}, cache: 'no-store'});
         data = await response.json();
         if (!response.ok) throw new Error(data.detail || 'Request failed');
       } catch (error) {
@@ -157,7 +159,7 @@
     }
     async function refresh() {
       try {
-        const data = await (await fetch('/api/collector/queue?limit=60', {cache: 'no-store'})).json();
+        const data = await (await apiFetch('/api/collector/queue?limit=60', {cache: 'no-store'})).json();
         items = data.items;
         pausedUntil = data.paused_until;
         for (const id of [...opened]) if (!items.some(item => item.station_id === id)) opened.delete(id);
@@ -178,7 +180,7 @@
       const key = getKey(), body = document.getElementById('audit-body');
       if ((keyRequired && !key) || !document.getElementById('audit-panel').open) return;
       try {
-        const response = await fetch('/api/collector/audit?limit=100', {headers: {'X-Collector-Key': key}, cache: 'no-store'});
+        const response = await apiFetch('/api/collector/audit?limit=100', {headers: {'X-Collector-Key': key}, cache: 'no-store'});
         if (!response.ok) { body.innerHTML = '<tr><td colspan="6">Wrong collector key.</td></tr>'; return; }
         const entries = (await response.json()).entries;
         body.innerHTML = entries.length ? entries.map(e => `
@@ -196,7 +198,7 @@
     document.getElementById('audit-body').addEventListener('click', async event => {
       const button = event.target.closest('button[data-revert]');
       if (!button || !confirm(`Undo every price contributor ${button.dataset.revert} got accepted?`)) return;
-      const response = await fetch('/api/collector/revert', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Collector-Key': getKey()},
+      const response = await apiFetch('/api/collector/revert', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Collector-Key': getKey()},
         body: JSON.stringify({contributor: button.dataset.revert})});
       const data = await response.json();
       alert(response.ok ? `Restored ${data.restored} price(s).` : (data.detail || 'Undo failed'));

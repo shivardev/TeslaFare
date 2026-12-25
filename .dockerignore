@@ -21,3 +21,8 @@ design
 Dockerfile
 docker-compose.yml
 .dockerignore
+
+# The original image does not need the standalone React/Go planner.
+lite
+frontend
+gateway

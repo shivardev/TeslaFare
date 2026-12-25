@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TeslaFare price helper
 // @namespace    teslafare
-// @version      5.0
+// @version      5.2
 // @description  Reads the Supercharger price Tesla's Find Us page shows you and sends it to your TeslaFare trip.
 // @match        https://www.tesla.com/findus*
 // @include      __SERVER__/*
@@ -14,7 +14,7 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  const VERSION = '5.0';
+  const VERSION = '5.2';
   const SERVER = '__SERVER__';
   const BUILT_IN_KEY = '__KEY__';
   // Every tab opened by a TeslaFare planner carries that planner's price session in its name
@@ -30,7 +30,7 @@
   });
 
   // ---------- On the TeslaFare planner page: just say the helper is installed ----------
-  if (location.href.startsWith(SERVER)) {
+  if (location.origin === new URL(SERVER).origin || location.origin === "__FRONTEND__") {
     document.documentElement.setAttribute('data-teslafare-helper', VERSION);
     return;
   }
@@ -57,6 +57,26 @@
   }
 
   const stationId = () => new URLSearchParams(location.search).get('location') || '';
+  // A planner queue carries only station IDs. Always navigate to the fixed Tesla origin.
+  const prefix = `teslafare-s-${SESSION}-queue-`;
+  const queue = SESSION && window.name.startsWith(prefix) ? window.name.slice(prefix.length).split(',') : [];
+  const queued = queue.length && queue[0] === encodeURIComponent(stationId());
+  let finished = false;
+  function advance(message) {
+    if (finished) return;
+    finished = true;
+    if (!queued || queue.length === 1) {
+      panel(message + '. Closing…', 'ok');
+      setTimeout(() => closeTab(message), 600);
+      return;
+    }
+    queue.shift();
+    panel(message + `. ${queue.length} remaining. Close this tab to stop.`, 'ok');
+    setTimeout(() => {
+      window.name = prefix + queue.join(',');
+      location.replace('https://www.tesla.com/findus?location=' + encodeURIComponent(decodeURIComponent(queue[0])));
+    }, 1500);
+  }
   // Browsers only let a script close a tab it opened (and one that hasn't navigated around).
   function closeTab(message) {
     (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window).close();
@@ -123,9 +143,11 @@
   // The map loads each station's details (including pricing) from a get-charger-details request.
   // Read that same data once: keep it for this browser's planner tab, and in host mode save it on the server.
   async function check() {
+    if (finished) return;
     const urls = performance.getEntriesByType('resource').map(entry => entry.name)
       .filter(url => url.includes('get-charger-details') && !seen.has(url));
     for (const url of urls) {
+      if (finished) return;
       seen.add(url);
       let payload;
       try {
@@ -141,14 +163,19 @@
         : await api('POST', '/api/collector/price', {page_url: location.href, request_url: url, payload});
       if (status !== 200) { panel(data.detail || ('server answered ' + status), 'warn', !SESSION); continue; }
       if (SESSION && collectorKey()) api('POST', '/api/collector/price', {page_url: location.href, request_url: url, payload});
-      const message = SESSION ? `got ${data.station_name}: ${data.summary} for your trip and shared it` : `saved ${data.station_name}: ${data.summary}`;
+      const message = SESSION ? `got ${data.station_name}: ${data.summary} for your trip` : `saved ${data.station_name}: ${data.summary}`;
       if (OPENED_BY_TESLAFARE) {
-        panel(message + '. Closing…', 'ok');
-        setTimeout(() => closeTab(message), 600);
+        advance(message);
       } else {
         panel(message, 'ok', !SESSION);
       }
     }
+  }
+  if (queued) {
+    panel(`Reading price. ${queue.length} left including this station. Close this tab to stop.`, 'info');
+    setTimeout(() => {
+      if (!finished) panel('No price received. Close this tab and retry from the planner.', 'warn');
+    }, 30000);
   }
   performance.setResourceTimingBufferSize(1000);
   performance.addEventListener('resourcetimingbufferfull', () => performance.clearResourceTimings());

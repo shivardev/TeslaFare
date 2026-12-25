@@ -1,6 +1,8 @@
 <!doctype html>
 <html lang="en">
 <head>
+  {% if api_origin %}<meta name="teslafare-api" content="{{ api_origin }}">{% endif %}
+  <script src="/static/api.js"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Cache-Control" content="no-store, max-age=0">
@@ -19,7 +21,7 @@
     </header>
 
     <section class="panel debug-panel" aria-label="Station pricing diagnostics">
-      {% if rows %}
+      {% if rows or api_origin %}
       <div class="debug-table-wrap">
         <table class="debug-table">
           <thead>
@@ -46,7 +48,8 @@
           </tbody>
         </table>
       </div>
-      {% else %}
+      {% endif %}
+      {% if not rows %}
       <div class="debug-zero">
         <strong>No pricing requests yet</strong>
         <p>Plan a trip first, then return here to inspect station responses.</p>
@@ -55,6 +58,7 @@
       {% endif %}
     </section>
   </main>
+  {% if api_origin %}<script src="/static/diagnostics.js"></script>{% else %}
   <script>
     for (const time of document.querySelectorAll('.debug-date time')) {
       const date = new Date(time.dateTime);
@@ -63,6 +67,6 @@
         time.title = date.toLocaleString();
       }
     }
-  </script>
+  </script>{% endif %}
 </body>
 </html>

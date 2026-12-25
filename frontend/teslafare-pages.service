@@ -1,0 +1,11 @@
+[Unit]
+Description=TeslaFare static preview on loopback
+
+[Service]
+WorkingDirectory=%h/Projects/TeslaFare
+ExecStart=/usr/bin/python3 frontend/preview.py
+Restart=on-failure
+RestartSec=8
+
+[Install]
+WantedBy=default.target

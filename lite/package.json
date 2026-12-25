@@ -1,0 +1,20 @@
+{
+  "dependencies": {
+    "leaflet": "^1.9.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tz-lookup": "^6.1.25"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "prettier": "^3.10.3"
+  },
+  "name": "teslafare-lite",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "mkdir -p dist && cp src/index.html dist/ && cp ../app/data/price_seed.json dist/prices.json && esbuild src/main.jsx src/worker.js --bundle --minify --loader:.png=dataurl --outdir=dist",
+    "test": "node --test"
+  }
+}

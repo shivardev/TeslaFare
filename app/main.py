@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import math
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -971,7 +973,14 @@ async def collector_userscript(request: Request, key: str = ""):
     server = (settings.public_url or str(request.base_url)).rstrip("/")
     host = httpx.URL(server).host or "localhost"
     script = (BASE_DIR / "static" / "collector.user.js").read_text(encoding="utf-8")
-    script = script.replace("__SERVER__", server).replace("__HOST__", host).replace("__KEY__", key.replace("'", ""))
+    frontend = settings.frontend_url or server
+    for origin in (frontend, server):
+        if not re.fullmatch(r"https?://[a-zA-Z0-9.-]+(?::[0-9]+)?", origin):
+            raise HTTPException(400, "Invalid site origin")
+    if frontend != server:
+        script = script.replace("// @include      __SERVER__/*", "// @include      __SERVER__/*\n// @include      __FRONTEND__/*")
+    script = script.replace("__SERVER__", server).replace("__HOST__", host).replace("__FRONTEND__", frontend)
+    script = script.replace("'__KEY__'", json.dumps(key))
     return PlainTextResponse(script, media_type="text/javascript", headers={"Cache-Control": "no-store, max-age=0"})
 
 
@@ -1028,6 +1037,30 @@ async def pricing_debug_page(request: Request):
 
 @app.post("/api/trip", response_model=TripResponse)
 async def trip(req: TripRequest) -> TripResponse:
+    return await _plan_trip(req, browser=False)
+
+
+@app.post("/api/trip/prepare")
+async def prepare_trip(req: TripRequest):
+    return await _plan_trip(req, browser=True)
+
+
+class GeometryRequest(BaseModel):
+    indices: list[int] = Field(max_length=256)
+
+
+@app.post("/api/trips/{trip_id}/geometry")
+async def plan_geometry(trip_id: str, req: GeometryRequest):
+    graph, *_ = _trip_context(trip_id)
+    indices = req.indices
+    if (indices != sorted(set(indices)) or
+            any(i <= 0 or i >= graph.destination_index for i in indices)):
+        raise HTTPException(422, "Invalid trip node sequence")
+    points = [graph.nodes[i].coordinate for i in [0, *indices, graph.destination_index]]
+    return {"geometry": await _plan_geometry(points)}
+
+
+async def _plan_trip(req: TripRequest, *, browser: bool):
     try:
         profile = vehicle_cfg.planning_profile(
             req.vehicle_profile_id,
@@ -1067,7 +1100,7 @@ async def trip(req: TripRequest) -> TripResponse:
 
         _publish_progress(req.progress_id, stage="chargers", message="Loading the Supercharger catalog")
         all_chargers = await chargers_provider.all_open()
-        charger_knowledge.remember_stations(all_chargers)
+        await asyncio.to_thread(charger_knowledge.remember_stations, all_chargers)
         log.info("Open Superchargers loaded: %d; filtering route corridor...", len(all_chargers))
         leg_candidates = _leg_candidates(all_chargers, legs)
         candidates = _unique_stations(leg_candidates)
@@ -1307,49 +1340,51 @@ async def trip(req: TripRequest) -> TripResponse:
             req.desired_departure_time,
             req.departure_window_hours,
         )
-        all_plans = []
-        departure_options = []
-        states_evaluated = 0
-        for departure_index, depart in enumerate(departures, start=1):
+        chosen, departure_options = [], []
+        if not browser:
+            all_plans = []
+            departure_options = []
+            states_evaluated = 0
+            for departure_index, depart in enumerate(departures, start=1):
+                _publish_progress(
+                    req.progress_id,
+                    stage="optimizing",
+                    message=f"Comparing departure {departure_index} of {len(departures)}: {depart.strftime('%a %I:%M %p')}",
+                    departure_completed=departure_index - 1,
+                    departure_total=len(departures),
+                )
+                plans, states = optimize_departure(
+                    graph,
+                    depart,
+                    energy,
+                    charging,
+                    trip_cfg,
+                )
+                states_evaluated += states
+                all_plans.extend(plans)
+                if plans:
+                    option = min(plans, key=lambda p: (p.charging_cost, p.total_minutes)).model_copy(deep=True)
+                    option.category = "DEPARTURE OPTION"
+                    departure_options.append(option)
             _publish_progress(
                 req.progress_id,
                 stage="optimizing",
-                message=f"Comparing departure {departure_index} of {len(departures)}: {depart.strftime('%a %I:%M %p')}",
-                departure_completed=departure_index - 1,
+                message=f"Compared all {len(departures)} departure times; selecting useful plans",
+                departure_completed=len(departures),
                 departure_total=len(departures),
             )
-            plans, states = optimize_departure(
-                graph,
-                depart,
-                energy,
-                charging,
-                trip_cfg,
+            log.info(
+                "Optimization: departures tested=%d states evaluated=%d routes found=%d",
+                len(departures), states_evaluated, len(all_plans),
             )
-            states_evaluated += states
-            all_plans.extend(plans)
-            if plans:
-                option = min(plans, key=lambda p: (p.charging_cost, p.total_minutes)).model_copy(deep=True)
-                option.category = "DEPARTURE OPTION"
-                departure_options.append(option)
-        _publish_progress(
-            req.progress_id,
-            stage="optimizing",
-            message=f"Compared all {len(departures)} departure times; selecting useful plans",
-            departure_completed=len(departures),
-            departure_total=len(departures),
-        )
-        log.info(
-            "Optimization: departures tested=%d states evaluated=%d routes found=%d",
-            len(departures), states_evaluated, len(all_plans),
-        )
 
-        chosen = choose_useful_plans(all_plans, base_route.distance_miles)
-        for plan in chosen:
-            plan.route_geometry = await _plan_geometry(_plan_points(origin.coordinate, destination.coordinate, plan))
-        if chosen:
-            log.info("Best route: $%.2f / %.0f min / %d stops", chosen[0].charging_cost, chosen[0].total_minutes, len(chosen[0].stops))
-        else:
-            warnings.append("No feasible route was found within the configured SOC and detour constraints.")
+            chosen = choose_useful_plans(all_plans, base_route.distance_miles)
+            for plan in chosen:
+                plan.route_geometry = await _plan_geometry(_plan_points(origin.coordinate, destination.coordinate, plan))
+            if chosen:
+                log.info("Best route: $%.2f / %.0f min / %d stops", chosen[0].charging_cost, chosen[0].total_minutes, len(chosen[0].stops))
+            else:
+                warnings.append("No feasible route was found within the configured SOC and detour constraints.")
 
         kept_ids = {c.location_id for c in kept_usable}
         timezone_missing_ids = {c.location_id for c in timezone_missing}
@@ -1462,6 +1497,10 @@ async def trip(req: TripRequest) -> TripResponse:
                 "max_preferred_charge_soc": vehicle_cfg.MAX_PREFERRED_CHARGE_SOC,
             },
         )
+        if browser:
+            _publish_progress(req.progress_id, stage="optimizing", message="Comparing plans in browser", complete=True)
+            return dict(trip=response, graph=graph, cfg=trip_cfg, energy=energy, charging=charging,
+                        departures=departures, replay=replay)
         _publish_progress(
             req.progress_id,
             stage="complete",

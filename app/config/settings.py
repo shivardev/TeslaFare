@@ -78,6 +78,7 @@ class Settings:
     # After a collector reports Tesla's "Access Denied", collection pauses this long.
     collector_pause_minutes: float = float(os.getenv("COLLECTOR_PAUSE_MINUTES", "30"))
     # Public address of this server (e.g. https://teslaflare.blazingbane.com); used in the userscript.
+    frontend_url: str = os.getenv("FRONTEND_URL", "").rstrip("/")
     public_url: str = os.getenv("PUBLIC_URL", "")
     # Shared price database. Every instance pulls it daily; with CENTRAL_CONTRIBUTOR_KEY set, prices
     # collected here are also forwarded to it. Set CENTRAL_PRICE_URL= (empty) to turn both off.
